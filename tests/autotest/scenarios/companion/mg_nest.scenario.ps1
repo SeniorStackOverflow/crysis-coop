@@ -20,6 +20,11 @@
             Send-Game host "coop_god 1"
             Send-Game host "coop_test_shottrace 1"
             Pause-Game 15
+            # (its fire held until the fight step: free to shoot, it killed the
+            # gunner during the placement below in 7 of 16 runs - a head shot
+            # before the fight's mark, so the fight saw no gunner and counted
+            # "hit 0 times", both builds, 2026-10-23/24)
+            Send-Agent "fire off" | Out-Null
             Send-Game host ('#local p={x=' + $P.Wake[0] + ',y=' + $P.Wake[1] + ',z=0}; p.z=System.GetTerrainElevation(p)+0.5; g_gameRules.game:MovePlayer(g_localActorId,p,{x=0,y=0,z=0}); local c=System.GetEntityByName("Companion"); g_gameRules.game:MovePlayer(c.id,{x=p.x-3,y=p.y-3,z=p.z},{x=0,y=0,z=0}); System.LogAlways("[CHK] the players by the huts")')
             Send-Agent "hold" | Out-Null
             # (the huts' soldiers come out when a player is near)
@@ -56,10 +61,22 @@
                 if ($at -and [Math]::Abs([double]$at.Match.Groups[1].Value - $P.Spot[0]) -lt 1.0 -and [Math]::Abs([double]$at.Match.Groups[2].Value - $P.Spot[1]) -lt 1.0) { break }
             }
             Require ($at -and [Math]::Abs([double]$at.Match.Groups[1].Value - $P.Spot[0]) -lt 1.5) ("the companion holds at the spot (" + $(if ($at) { $at.Text } else { 'no line' }) + ")")
+            $mG = New-Mark
+            Send-Game host ('#local s=System.GetEntityByName("' + $P.Gunner + '"); local q=s:GetWorldPos(); local p=System.GetEntityByName("' + $P.Gun + '"):GetWorldPos(); System.LogAlways(string.format("[CHK] gunner health %d, %.1f m from the gun", s.actor:GetHealth(), math.sqrt((q.x-p.x)^2+(q.y-p.y)^2)))')
+            $g = Wait-Log host '^\[CHK\] gunner health (-?\d+)' 5 $mG
+            Require ($g -and [int]$g.Match.Groups[1].Value -gt 0) ("the gunner is alive when the fight begins (" + $(if ($g) { $g.Text } else { 'no line' }) + ")")
+            # (and the nest firing on it first, as on the user's jeep: with its
+            # fire held it stood unheard, the gunner had only a "Perception of
+            # Companion" and its first burst killed him before he fired once,
+            # 4 of 4 runs, 2026-10-24)
+            $mF = New-Mark
+            $opened = Wait-Log host ('\] HIT player Companion by ' + $P.Gunner + ' weapon=ShiTen ') 30 $mF
+            Check $true ("the nest fired on the companion before the fight: " + $(if ($opened) { 'yes' } else { 'not within 30 s' }))
             Send-Game host "coop_god 2"
         }
         Step "the fight" {
             $m = New-Mark
+            Send-Agent "fire on" | Out-Null
             $end = (Get-Date).AddSeconds($P.Fight)
             while ((Get-Date) -lt $end) {
                 Pause-Game 5
@@ -70,13 +87,24 @@
             Pause-Game 2
             $nestOnIt = Count-Log host ('\] HIT player Companion by ' + $P.Gunner + ' weapon=ShiTen ') $m
             $gunnerAny = @(Find-Log host ('\] HIT \S+( \S+)? by ' + $P.Gunner + ' weapon=(\S+)') $m -All | ForEach-Object { if ($_.Text -match 'weapon=(\S+)') { $Matches[1] } } | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" })
-            # (from when the huts woke: it may take him on before the fight step)
-            $fighting = Count-Log companion ('^\[CoopAgent\] fighting ' + $P.Gunner)
+            $fighting = Count-Log companion ('^\[CoopAgent\] fighting ' + $P.Gunner) $m
             $hits = @(Find-Log host ('\] HIT ' + $P.Gunner + ' by Companion ') $m -All)
             $killed = @($hits | Where-Object { $_.Text -match 'KILLED' }).Count
             $heads = @($hits | Where-Object { $_.Text -match 'dmg=([\d.]+)' -and [double]$Matches[1] -ge 1000 }).Count
             $fled = Count-Log companion 'cloaks to get away' $m
             $bursts = @(Find-Log companion ('^\[CoopAgent\] burst at ' + $P.Gunner) $m -All).Count
+            # (and a round from each: the spot is in a rice field, 0.6 m of water;
+            # lying down there its gun was under the surface, and down in its
+            # cover each burst was let go in the frame it began - 23 of 24 left
+            # nothing, 2026-10-24)
+            $withRound = 0; $dry = 0; $open = $false; $got = $false
+            foreach ($l in @(Find-Log companion ('^\[CoopAgent\] burst at ' + $P.Gunner + '|^\[CoopBullet\] \S+ leaves ') $m -All)) {
+                if ($l.Text -match '^\[CoopAgent\] burst at') {
+                    if ($open) { if ($got) { $withRound++ } else { $dry++ } }
+                    $open = $true; $got = $false
+                } elseif ($open) { $got = $true }
+            }
+            if ($open) { if ($got) { $withRound++ } else { $dry++ } }
             $notPicked = @(Find-Log companion ('^\[CoopAgent\] not picked ' + $P.Gunner) $m -All | ForEach-Object { $_.Text -replace '^\[CoopAgent\] ', '' })
             $blocked = @(Find-Log companion ('(on foot at|the gun''s line at) ' + $P.Gunner + '.*blocked') $m -All | ForEach-Object { $_.Text -replace '^\[CoopAgent\] ', '' })
             $downs = Count-Log host '^\[Coop\] Companion is down' $m
@@ -85,6 +113,7 @@
             Require ($nestOnIt -ge 1 -or $fighting -ge 1) "the nest took part in the fight (it hit the companion $nestOnIt times, the companion fought its gunner $fighting times)"
             Check ($fighting -ge 1) "the companion picked the gunner behind the mounted gun as its enemy"
             Check ($hits.Count -ge 1) "the companion hit the gunner $($hits.Count) times ($heads in the head, killed $killed; $bursts bursts at him)"
+            Check ($dry -le [Math]::Max(1, [int](($withRound + $dry) / 4))) "its bursts at him left the gun ($withRound with a round, $dry with none)"
             Check ($fled -le 1) "it did not keep fleeing the nest cloaked ($fled escapes; down $downs times)"
         }
     }

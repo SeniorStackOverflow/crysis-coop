@@ -593,6 +593,16 @@ void CProjectile::Launch(const Vec3 &pos, const Vec3 &dir, const Vec3 &velocity,
 
 	m_last = pos;
 
+	// Crysis Coop testing (coop_test_shottrace 1): a joined player's own
+	// shots in its game, where each leaves and where it goes (bursts at a
+	// gunner behind a mounted gun reached the server once in 27, 2026-10-24)
+	static ICVar* pShotTrace = gEnv->pConsole->GetCVar("coop_test_shottrace");
+	if (pShotTrace && pShotTrace->GetIVal() && !gEnv->bServer && !IsRemote() && m_ownerId && m_ownerId == g_pGame->GetIGameFramework()->GetClientActorId())
+	{
+		const Vec3 d = dir.GetNormalizedSafe();
+		CryLogAlways("[CoopBullet] %s leaves %.2f %.2f %.2f dir %.4f %.4f %.4f", GetEntity()->GetClass()->GetName(), pos.x, pos.y, pos.z, d.x, d.y, d.z);
+	}
+
 	// Attach effect when fired (not first update)
 	if (m_trailEffectId<0)
 		TrailEffect(true);

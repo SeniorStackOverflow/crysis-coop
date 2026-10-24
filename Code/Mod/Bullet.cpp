@@ -50,6 +50,21 @@ void CBullet::HandleEvent(const SGameObjectEvent &event)
         
 		IEntity *pTarget = pCollision->iForeignData[1]==PHYS_FOREIGN_ID_ENTITY ? (IEntity*)pCollision->pForeignData[1]:0;
 
+		// Crysis Coop testing (coop_test_shottrace 1): what a joined player's
+		// own bullet hits in its game (only a hit on an entity reaches the
+		// server, and not one from behind)
+		static ICVar* pShotTrace = gEnv->pConsole->GetCVar("coop_test_shottrace");
+		if (pShotTrace && pShotTrace->GetIVal() && !gEnv->bServer && !IsRemote() && m_ownerId && m_ownerId == g_pGame->GetIGameFramework()->GetClientActorId())
+		{
+			IPhysicalEntity* pOther = pCollision->pEntity[1];
+			ISurfaceTypeManager* pTypes = gEnv->p3DEngine->GetMaterialManager()->GetSurfaceTypeManager();
+			ISurfaceType* pSurface = pTypes ? pTypes->GetSurfaceType(pCollision->idmat[1]) : 0;
+			const Vec3 d = pCollision->vloc[0].GetNormalizedSafe();
+			CryLogAlways("[CoopBullet] hits %s (physics type %d, part %d, %s) at %.2f %.2f %.2f, flying %.4f %.4f %.4f%s",
+				pTarget ? pTarget->GetName() : "something static", pOther ? pOther->GetType() : -1, pCollision->partid[1], pSurface ? pSurface->GetName() : "?",
+				pCollision->pt.x, pCollision->pt.y, pCollision->pt.z, d.x, d.y, d.z, d.Dot(pCollision->n) > 0 ? " (from behind: no hit sent)" : "");
+		}
+
 		//Only process hits that have a target
 		if(pTarget)
 		{

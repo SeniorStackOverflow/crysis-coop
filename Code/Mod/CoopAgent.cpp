@@ -736,6 +736,18 @@ namespace
 			pInput->OnAction(action, press ? eAAM_OnPress : eAAM_OnRelease, press ? 1.0f : 0.0f);
 	}
 
+	// the fire key: the steps of a think each have their say (FightStep
+	// shoots, the cover's step ducks, the suit's step lets go for the cloak),
+	// s_bot.attackHeld is the last word so far; the weapon gets the frame's
+	// last word once, after the think (ApplyFire). Let go and pressed again
+	// in one frame the weapon fired nothing: lying in its cover the fall-back
+	// step let go (no enemy within 30 m) and FightStep pressed again, each
+	// frame, 23 bursts aimed at a mounted gun's gunner, no round left the gun
+	// (the autotester's companion-mg-nest, 2026-10-24)
+	bool s_firePressed = false;    // the key down for the weapon, since the last frame
+	bool s_burstPending = false;   // FightStep began a burst this frame (counted once the key goes down)
+	string s_burstTrace;           // its trace line (coop_test_shottrace)
+
 	void Fire(CPlayer* pPlayer, bool on)
 	{
 		// not with something in both hands, nor while picking up: the fire
@@ -749,11 +761,23 @@ namespace
 					|| ((state & eOHS_HOLDING_OBJECT) && pOffHand->GetGrabType() != 0))
 					on = false;
 			}
-		if (on != s_bot.attackHeld)
+		s_bot.attackHeld = on;
+	}
+
+	void ApplyFire(CPlayer* pPlayer)
+	{
+		if (pPlayer && s_bot.attackHeld != s_firePressed)
 		{
-			Press(pPlayer, g_pGame->Actions().attack1, on);
-			s_bot.attackHeld = on;
+			Press(pPlayer, g_pGame->Actions().attack1, s_bot.attackHeld);
+			s_firePressed = s_bot.attackHeld;
+			if (s_firePressed && s_burstPending)
+			{
+				++s_bot.bursts;
+				if (!s_burstTrace.empty())
+					CryLogAlways("%s", s_burstTrace.c_str());
+			}
 		}
+		s_burstPending = false;
 	}
 
 	void HoldUse(CPlayer* pPlayer, bool on, EntityId forWhom)
@@ -2916,6 +2940,20 @@ namespace
 		return true;
 	}
 
+	// lying there its gun would be under water: no player fires with his
+	// weapon below the surface (CPlayer::CanFire). In a rice field 0.6 m deep
+	// its gun lying down was 10 cm under it: it lay there "hidden" while a
+	// mounted gun's gunner hit it, its bursts at him left no round (the
+	// autotester's companion-mg-nest, 2026-10-24). Lying, the gun is 0.5 m
+	// over its feet; crouched 1.0
+	float s_wetToldAt = -100.0f;
+
+	bool GunWetLying(const Vec3& feet)
+	{
+		const float water = gEnv->p3DEngine->GetWaterLevel(&feet);
+		return water > WATER_LEVEL_UNKNOWN && water > feet.z + 0.35f;
+	}
+
 	// the energy a cloaked walk of that long takes (the suit drains 5 a metre
 	// walking cloaked, nothing back while cloaked), with some to spare
 	float CloakNeed(float metres)
@@ -3045,7 +3083,7 @@ namespace
 				shooters.push_back(pEnemy);
 			const bool inCover = s_bot.haveCover && Dist2D(s_bot.cover, pos) < 1.5f;
 			const bool hiddenCrouching = HiddenFrom(pMe, pos, 1.0f, shooters);
-			const bool hiddenLying = hiddenCrouching || HiddenFrom(pMe, pos, 0.4f, shooters);
+			const bool hiddenLying = hiddenCrouching || (!GunWetLying(pos) && HiddenFrom(pMe, pos, 0.4f, shooters));
 			const char* how = "falls back to cover";
 			// (its cover only while it still hides it: one flanked is no cover;
 			// never where a heavy gun just hit it: its rounds go through planks;
@@ -3220,7 +3258,7 @@ namespace
 					RecentShooters(1.5f, shooters);
 					if (!shooters.empty() && !HiddenFrom(pMe, pos, eyeUp, shooters))
 					{
-						if (!lying && HiddenFrom(pMe, pos, 0.4f, shooters))
+						if (!lying && !GunWetLying(pos) && HiddenFrom(pMe, pos, 0.4f, shooters))
 						{
 							s_bot.proneUntil = Now() + 6.0f;
 							s_bot.coverReachedAt = Now();
@@ -3498,7 +3536,7 @@ namespace
 			return;
 		// (into the cloak with the trigger let go: a shot already due would
 		// be fired from the cloak, the review; next frame)
-		if (want == NANOMODE_CLOAK && s_bot.attackHeld)
+		if (want == NANOMODE_CLOAK && (s_bot.attackHeld || s_firePressed))
 		{
 			Fire(pMe, false);
 			return;
@@ -3795,6 +3833,9 @@ namespace
 			s_ctl.prone = lying;
 			if (lying)
 				s_bot.proneSeconds += gEnv->pTimer->GetFrameTime();
+			// (no shot down there, FightStep's press of this frame or not: let
+			// to shoot from down where its line was free, it drew the crossfire
+			// camp's soldiers onto it, 2 of 5 there against 6 of 6, 2026-10-24)
 			Fire(pMe, false);
 			if (lowClip && reserve > 0 && now > s_bot.reloadAt)
 			{
@@ -3807,7 +3848,7 @@ namespace
 			// when that hides it from him)
 			std::vector<IActor*> hitBy;
 			if (now - s_bot.hitAt < 0.3f && now - s_bot.peekSince > 1.0f && !lying && now - s_bot.heavyHitAt > 1.0f
-				&& (RecentShooters(0.5f, hitBy), !hitBy.empty()) && HiddenFrom(pMe, pos, 0.4f, hitBy))
+				&& (RecentShooters(0.5f, hitBy), !hitBy.empty()) && !GunWetLying(pos) && HiddenFrom(pMe, pos, 0.4f, hitBy))
 			{
 				s_bot.proneUntil = now + 6.0f;
 				s_bot.peekSince = now;
@@ -4446,7 +4487,10 @@ namespace
 			// (not a burst while the spread is wide, moving or just landed:
 			// 7-9 degrees at 30-60 m, every round wide of him; a moment later)
 			IFireMode* pSpreadMode = pWeapon->GetFireMode(pWeapon->GetCurrentFireMode());
-			const bool wide = !s_bot.attackHeld && range > 10.0f && pSpreadMode && pSpreadMode->GetSpread() > (smallFar ? 0.8f : 3.0f);
+			// (a burst begins when the key is up for the weapon and no step of
+			// this think pressed it yet: an earlier step's letting go is no
+			// new burst, it goes on)
+			const bool wide = !s_firePressed && !s_bot.attackHeld && range > 10.0f && pSpreadMode && pSpreadMode->GetSpread() > (smallFar ? 0.8f : 3.0f);
 			if (wide && now >= s_bot.pauseUntil && now < s_bot.burstUntil)
 			{
 				const float len = s_bot.burstUntil - s_bot.pauseUntil;
@@ -4457,9 +4501,12 @@ namespace
 			}
 			else if (now >= s_bot.pauseUntil && now < s_bot.burstUntil)
 			{
-				if (!s_bot.attackHeld)
+				if (!s_firePressed && !s_bot.attackHeld)
 				{
-					++s_bot.bursts;
+					// (counted and told once the key goes down for the weapon,
+					// ApplyFire: a later step of this think may let go again)
+					s_burstPending = true;
+					s_burstTrace.clear();
 					// testing (coop_test_shottrace 1): at what each burst goes and
 					// what the aim meets first (the truck took most of its shots)
 					static ICVar* pBurstTrace = gEnv->pConsole->GetCVar("coop_test_shottrace");
@@ -4491,7 +4538,7 @@ namespace
 							const Vec3 toAim = (aim - st.weaponPosition).GetNormalizedSafe(look);
 							gunOff = RAD2DEG(acos_tpl(clamp_tpl(st.fireDirection.GetNormalizedSafe(toAim).Dot(toAim), -1.0f, 1.0f)));
 						}
-						CryLogAlways("[CoopAgent] burst at %s (%.0f m%s%s): the aim meets %s at %.1f m, %.2f m from the aim point; the gun %.1f deg off him, spread %.1f",
+						s_burstTrace.Format("[CoopAgent] burst at %s (%.0f m%s%s): the aim meets %s at %.1f m, %.2f m from the aim point; the gun %.1f deg off him, spread %.1f",
 							pEnemy->GetEntity()->GetName(), range, pTheirs ? ", in " : "", pTheirs ? pTheirs->GetEntity()->GetName() : "",
 							pHit ? pHit->GetName() : any ? "something static" : "nothing", any ? hit.dist : -1.0f, any ? hit.pt.GetDistance(aim) : -1.0f,
 							gunOff, pGunMode ? pGunMode->GetSpread() : -1.0f);
@@ -8571,6 +8618,7 @@ void CoopAgent::Update(float frameTime)
 		UpdateCompanionGame();
 		UpdateBridge();
 		Think(frameTime);
+		ApplyFire(LocalPlayer());
 	}
 	else
 		UpdateHost();
@@ -8636,12 +8684,19 @@ void CoopAgent::SteerInput(CPlayer* pPlayer, Ang3& deltaRotation, Vec3& deltaMov
 		actions |= ACTION_SPRINT;
 	else
 		actions &= ~ACTION_SPRINT;
-	if (s_ctl.crouch)
+	// (lying down: no cover close by under fire, or the cover hides it only so;
+	// crouched where its gun would be under water lying, it can fire so)
+	const bool wet = s_ctl.prone && !s_ctl.crouch && GunWetLying(pPlayer->GetEntity()->GetWorldPos());
+	if (wet && Now() - s_wetToldAt > 10.0f)
+	{
+		s_wetToldAt = Now();
+		Event("would lie down in water: its gun under the surface, crouches");
+	}
+	if (s_ctl.crouch || wet)
 		actions |= ACTION_CROUCH;
 	else
 		actions &= ~ACTION_CROUCH;
-	// (lying down: no cover close by under fire, or the cover hides it only so)
-	if (s_ctl.prone && !s_ctl.crouch)
+	if (s_ctl.prone && !s_ctl.crouch && !wet)
 		actions |= ACTION_PRONE;
 	else
 		actions &= ~ACTION_PRONE;
@@ -9031,7 +9086,7 @@ void CoopAgent::OnPath(int op, const char* goal, const char* text)
 			Vec3 at;
 			const int got = goal ? sscanf(goal, "%f %f %f %d %d", &at.x, &at.y, &at.z, &peek, &prone) : 0;
 			s_bot.coverPeek = got >= 4 ? peek : 0;
-			s_bot.coverProne = got >= 5 && prone != 0;
+			s_bot.coverProne = got >= 5 && prone != 0 && !GunWetLying(g);
 			s_bot.coverReachedAt = -1.0f;
 			s_bot.proneUntil = 0.0f;
 			s_bot.coverBest = 1e9f;
