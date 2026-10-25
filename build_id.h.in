@@ -1,0 +1,5 @@
+#pragma once
+
+// Crysis Coop: the commit this build is made from, "+changes" when the working
+// tree differed (Docs/VERSIONING.md); CMakeLists.txt configures it
+#define COOP_BUILD_ID "${COOP_BUILD_ID}"

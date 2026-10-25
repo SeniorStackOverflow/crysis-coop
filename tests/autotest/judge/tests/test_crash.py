@@ -423,6 +423,12 @@ class Symbols(unittest.TestCase):
         self.assertIn("?UpdateContinue@?A0xc47c6e26@@YAXXZ", f.en)
         self.assertEqual(f.key, "host:coop.dll+0x9a761")
 
+    def test_named_with_a_build_id(self):
+        # (0.12 on: the line carries the build id, Docs/VERSIONING.md)
+        line = BUILD_OK.replace(" built=", " build=949fbb5+changes built=")
+        f = crashes(ctx_of(line + ADK_OFF, map_path=self.map))[0]
+        self.assertIn("Coop.dll (CoopSave::UpdateContinue+0x41)", f.ru)
+
     def test_no_coopbuild_no_names(self):
         # a log of an older DLL (before [CoopBuild]) named from today's map
         # gets wrong names: none at all

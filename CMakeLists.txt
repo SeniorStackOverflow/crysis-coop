@@ -34,6 +34,28 @@ configure_file(logo.jpg ${PROJECT_BINARY_DIR}/../logo.jpg COPYONLY)
 
 configure_file(project.h.in ${PROJECT_BINARY_DIR}/project.h)
 
+# Crysis Coop: the build id (Docs/VERSIONING.md): the commit this build is made
+# from, "+changes" when the working tree differs from it. build_coop.bat
+# configures anew every time; only Code/Mod/CoopBuildId.cpp includes it
+set(COOP_BUILD_ID "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+	execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+		WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" OUTPUT_VARIABLE COOP_COMMIT RESULT_VARIABLE COOP_GIT_RESULT
+		OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+	if(COOP_GIT_RESULT EQUAL 0 AND COOP_COMMIT)
+		# (what the mod is made of, new files too - as tools/package.ps1 checks)
+		execute_process(COMMAND "${GIT_EXECUTABLE}" status --porcelain -- Mod Code Launcher Installer
+			CMakeLists.txt info.xml.in project.h.in build_id.h.in
+			WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" OUTPUT_VARIABLE COOP_GIT_CHANGES ERROR_QUIET)
+		set(COOP_BUILD_ID "${COOP_COMMIT}")
+		if(COOP_GIT_CHANGES)
+			string(APPEND COOP_BUILD_ID "+changes")
+		endif()
+	endif()
+endif()
+configure_file(build_id.h.in ${PROJECT_BINARY_DIR}/build_id.h)
+
 ################################################################################
 
 add_library(${CMAKE_PROJECT_NAME} MODULE
@@ -63,6 +85,7 @@ add_library(${CMAKE_PROJECT_NAME} MODULE
 	Code/Mod/CoopPak.cpp
 	Code/Mod/CoopProps.cpp
 	Code/Mod/CoopAgent.cpp
+	Code/Mod/CoopBuildId.cpp
 	Code/Mod/CoopJpeg.cpp
 	Code/Mod/CoopSave.cpp
 	Code/Mod/CoopSound.cpp

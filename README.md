@@ -97,11 +97,15 @@ build_coop.bat
 ```
 
 This builds the 32-bit `Coop.dll` and the launcher `CrysisCoop.exe`, and copies them, together with `Mod/`, into
-`..\Mods\Coop` (the launcher also into the game folder). The launcher updates this copy like any other only when a
-newer release than the build is out (keep your build's version ahead, or use `-coop_noupdate`). Run the game with
+`..\Mods\Coop` (the launcher also into the game folder). Such a build keeps the last release's version; the launcher
+replaces it like any other copy once a newer release is out (`-coop_noupdate` keeps it). Run the game with
 `..\CrysisCoop.exe`, or
 `Bin32\Crysis.exe -mod Coop` ([C1-Launcher](https://github.com/ccomrade/c1-launcher) is required). Edit scripts and
 configs in `Mod/`, not in `Mods\Coop`.
+
+Versions follow [Docs/VERSIONING.md](Docs/VERSIONING.md): a minor for something new, a patch for fixes (at most 9
+per minor); every release has its line in [CHANGELOG.md](CHANGELOG.md). `tools\bump_version.ps1 -Patch` /
+`-Minor -Title "..."` sets the next version. A build's id (its commit) is on the first lines of the game log.
 
 `tools\package.ps1` makes the release archive in `dist\`, and the automatic update in `dist\update-v<version>\`
 (signed with the release key from `tools\update_key.ps1`, kept on the publishing PC only).

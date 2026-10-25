@@ -8542,6 +8542,8 @@ string CoopAgent::EngineState(IVehicle* pVehicle)
 	return pVehicle ? EngineStateOf(pVehicle) : string();
 }
 
+const char* CoopBuildId();   // CoopBuildId.cpp
+
 void CoopAgent::Init()
 {
 	// which build runs, for whoever reads the log (the autotester checks it
@@ -8549,7 +8551,7 @@ void CoopAgent::Init()
 	{
 		char dll[MAX_PATH] = "";
 		GetModuleFileNameA((HMODULE)g_hInst, dll, MAX_PATH);
-		CryLogAlways("[CoopBuild] version=%s built=%s_%s dll=%s", PROJECT_VERSION, __DATE__, __TIME__, dll);
+		CryLogAlways("[CoopBuild] version=%s build=%s built=%s_%s dll=%s", PROJECT_VERSION, CoopBuildId(), __DATE__, __TIME__, dll);
 	}
 	s_pCompanion = gEnv->pConsole->RegisterInt("coop_companion", 0, VF_DUMPTODISK,
 		"Crysis Coop: 1 = the host's game starts an AI companion, a second player played by the game (or by an AI agent through MCP)");

@@ -27,7 +27,7 @@ mod's DLL (Mods\\<mod>\\Bin32\\<mod>.dll: Coop.dll, CoopTest.dll) are named from
 ctx.map_path (the MSVC linker map of the DLL that wrote the log): the nearest
 public or static symbol at or below the frame. The map fits only its own build,
 and an older crash named from a newer map gets wrong names, so: no
-"[CoopBuild] version=... built=<__DATE__>_<__TIME__> dll=<path>" line (written
+"[CoopBuild] version=... [build=<commit>] built=<__DATE__>_<__TIME__> dll=<path>" line (written
 by CoopAgent::Init from CGame::Init, CoopAgent.cpp; from 0.11.35) = no names;
 built= later than the map's link time = no names; built= more than
 SAME_BUILD_S before the link = names in en only, marked UNSURE (CoopAgent.cpp
@@ -87,7 +87,7 @@ RE_MODULE = re.compile(r"^(?P<lo>[0-9A-Fa-f]{8}|[0-9A-Fa-f]{16}) - (?P<hi>[0-9A-
 # ---------------------------------------------------------------- the mod
 
 RE_ADDED_MOD = re.compile(r"^Added MOD directory <Mods[\\/]([^\\/>]+)[\\/]?> to CryPak")
-RE_COOPBUILD = re.compile(r"^\[CoopBuild\] version=(\S+) built=([A-Za-z]{3} +\d{1,2} \d{4})_(\d\d:\d\d:\d\d) dll=(.*?)\s*$")
+RE_COOPBUILD = re.compile(r"^\[CoopBuild\] version=(\S+)(?: build=\S+)? built=([A-Za-z]{3} +\d{1,2} \d{4})_(\d\d:\d\d:\d\d) dll=(.*?)\s*$")
 RE_COOP_TAG = re.compile(r"^\[Coop[A-Z][A-Za-z]*\] ")
 RE_GAME_INIT = re.compile(r"^\[PlayerProfiles\] Login of user|^\[GameProfiles\]: Successfully|^\*LOADING: Level ")
 RE_MOD_DLL = re.compile(r"[\\/]Mods[\\/]([^\\/]+)[\\/]Bin(?:32|64)[\\/]([^\\/]+)\.dll$", re.I)
