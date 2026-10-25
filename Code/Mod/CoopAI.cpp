@@ -99,6 +99,8 @@ namespace
 	void OnMusicSync(int op, const char* name, const char* text, int type, float f);
 	void LocalStealth(float& bar, float& exposure);
 	void CmdTestStealth(IConsoleCmdArgs*);
+	void LogInputState();
+	void CmdTestInputState(IConsoleCmdArgs*);
 	bool DialogLockBusy();
 	void UpdateTeamMates(float frameTime);
 	void UpdateAIStateSync(float frameTime);
@@ -815,6 +817,7 @@ namespace
 		gEnv->pConsole->RegisterInt("coop_agent_look_net", 1, 0, "Crysis Coop: 1 = the AI companion's turns are sent to the server at once, as a mouse turn is (0: only with its key presses, as before; testing)");
 		gEnv->pConsole->RegisterInt("coop_test_vehseq_skip", 0, 0, "Crysis Coop testing (host): the next state of every vehicle is numbered this much higher (the old shared counter after a long rest)");
 		gEnv->pConsole->AddCommand("coop_test_stealth", CmdTestStealth, 0, "Crysis Coop testing: coop_test_stealth logs the AI system's detection levels of every player (server)");
+		gEnv->pConsole->AddCommand("coop_test_input_state", CmdTestInputState, 0, "Crysis Coop testing: coop_test_input_state logs the local player's action filters and maps ([CoopInput])");
 		gEnv->pConsole->AddCommand("coop_test_save", CmdTestSave, 0, "Crysis Coop testing: coop_test_save [name] saves as the single player menu does");
 		gEnv->pConsole->AddCommand("coop_test_ai_clear", CmdTestAIClear, 0, "Crysis Coop testing: coop_test_ai_clear <name> [proxy]: AIEVENT_CLEAR to that AI (proxy: its proxy reset too)");
 		gEnv->pConsole->AddCommand("coop_weapon_info", CmdWeaponInfo, 0, "Crysis Coop: log the damage of the local player's weapon and the item settings in use");
@@ -2940,29 +2943,7 @@ namespace
 		}
 
 		// input state of the local player (why can't he drive/move?)
-		IActionMapManager* pAM = g_pGame->GetIGameFramework()->GetIActionMapManager();
-		IActor* pLocal = g_pGame->GetIGameFramework()->GetClientActor();
-		if (pAM && pLocal)
-		{
-			static const char* filters[] = { "cutscene", "cutscene_no_player", "no_move", "no_mouse",
-				"vehicle_no_seat_change_and_exit", "freezetime", "in_vehicle_suit_menu", "no_connectivity", "coop_no_saveload" };
-			string f;
-			for (int i = 0; i < (int)(sizeof(filters)/sizeof(filters[0])); ++i)
-				if (pAM->IsFilterEnabled(filters[i])) { f += " "; f += filters[i]; }
-			IActionMap* pVeh = pAM->GetActionMap("vehicle");
-			IActionMap* pPl = pAM->GetActionMap("player");
-			if (IVehicle* pV = pLocal->GetLinkedVehicle())
-			{
-				IVehicleMovement* pM = pV->GetMovement();
-				CryLogAlways("[CoopInput] vehicle %s powered=%d processing=%d damage=%.2f destroyed=%d", pV->GetEntity()->GetName(),
-					pM ? (int)pM->IsPowered() : -1, pM ? (int)pM->IsMovementProcessingEnabled() : -1,
-					pM ? pM->GetDamageRatio() : -1.0f, (int)pV->IsDestroyed());
-			}
-			CryLogAlways("[CoopInput] %s filters:%s | maps vehicle=%d player=%d | vehicle=%s paused=%d", pLocal->GetEntity()->GetName(),
-				f.c_str(), pVeh ? (int)pVeh->Enabled() : -1, pPl ? (int)pPl->Enabled() : -1,
-				pLocal->GetLinkedVehicle() ? pLocal->GetLinkedVehicle()->GetEntity()->GetName() : "-",
-				(int)g_pGame->GetIGameFramework()->IsGamePaused());
-		}
+		LogInputState();
 	}
 }
 
@@ -6031,6 +6012,41 @@ namespace
 	}
 
 	// coop_test_stealth: the AI system's detection levels of every player (server)
+	// the local player's input: the action filters on, the action maps, his
+	// vehicle (why can't he drive/move?)
+	void LogInputState()
+	{
+		IActionMapManager* pAM = g_pGame->GetIGameFramework()->GetIActionMapManager();
+		IActor* pLocal = g_pGame->GetIGameFramework()->GetClientActor();
+		if (!pAM || !pLocal)
+			return;
+		static const char* filters[] = { "cutscene", "cutscene_no_player", "no_move", "no_mouse",
+			"vehicle_no_seat_change_and_exit", "freezetime", "in_vehicle_suit_menu", "no_connectivity", "coop_no_saveload" };
+		string f;
+		for (int i = 0; i < (int)(sizeof(filters)/sizeof(filters[0])); ++i)
+			if (pAM->IsFilterEnabled(filters[i])) { f += " "; f += filters[i]; }
+		IActionMap* pVeh = pAM->GetActionMap("vehicle");
+		IActionMap* pPl = pAM->GetActionMap("player");
+		if (IVehicle* pV = pLocal->GetLinkedVehicle())
+		{
+			IVehicleMovement* pM = pV->GetMovement();
+			CryLogAlways("[CoopInput] vehicle %s powered=%d processing=%d damage=%.2f destroyed=%d", pV->GetEntity()->GetName(),
+				pM ? (int)pM->IsPowered() : -1, pM ? (int)pM->IsMovementProcessingEnabled() : -1,
+				pM ? pM->GetDamageRatio() : -1.0f, (int)pV->IsDestroyed());
+		}
+		IAnimatedCharacter* pAC = static_cast<CActor*>(pLocal)->GetAnimatedCharacter();
+		CryLogAlways("[CoopInput] %s filters:%s | maps vehicle=%d player=%d | vehicle=%s paused=%d staged-locked=%d collider=%d", pLocal->GetEntity()->GetName(),
+			f.c_str(), pVeh ? (int)pVeh->Enabled() : -1, pPl ? (int)pPl->Enabled() : -1,
+			pLocal->GetLinkedVehicle() ? pLocal->GetLinkedVehicle()->GetEntity()->GetName() : "-",
+			(int)g_pGame->GetIGameFramework()->IsGamePaused(), (int)static_cast<CPlayer*>(pLocal)->IsStagingLocked(),
+			pAC ? (int)pAC->GetPhysicalColliderMode() : -1);
+	}
+
+	void CmdTestInputState(IConsoleCmdArgs*)
+	{
+		LogInputState();
+	}
+
 	void CmdTestStealth(IConsoleCmdArgs*)
 	{
 		if (!gEnv->pAISystem)

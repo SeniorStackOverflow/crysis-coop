@@ -9,10 +9,42 @@
 #include "PlayerMovementController.h"
 #include "Nodes/G2FlowBaseNode.h"
 #include "GameRules.h"
+#include "CoopAI.h"
+#include <map>
 
 // the player a level graph means (Nodes/CoopFlowNodes.cpp): the local player,
 // on the coop server the player that graph's Game:LocalPlayer chose
 CActor* CoopGraphPlayer(IFlowGraph* pGraph);
+
+namespace
+{
+	// Crysis Coop: the player each graph linked (Game:PlayerLink), unlinked
+	// by that graph's Unlink. The graph's player is the one closest to the
+	// graph's entity, chosen again twice a second: the Unlink went to
+	// another player than the Link when somebody came closer meanwhile, the
+	// linked one stayed linked for good
+	std::map<IFlowGraph*, EntityId> s_coopLinked;
+	// the same for the player each graph staged (Game:PlayerStaging)
+	std::map<IFlowGraph*, EntityId> s_coopStaged;
+}
+
+// the player this graph staged or linked while he still is (Game:LocalPlayer
+// keeps him as the graph's player meanwhile)
+EntityId CoopGraphHeldPlayer(IFlowGraph* pGraph)
+{
+	IActorSystem* pActors = g_pGame->GetIGameFramework()->GetIActorSystem();
+	std::map<IFlowGraph*, EntityId>::const_iterator itL = s_coopLinked.find(pGraph);
+	if (itL != s_coopLinked.end())
+		if (IActor* pActor = pActors->GetActor(itL->second))
+			if (pActor->IsPlayer() && pActor->GetHealth() > 0 && pActor->GetLinkedEntity())
+				return itL->second;
+	std::map<IFlowGraph*, EntityId>::const_iterator itS = s_coopStaged.find(pGraph);
+	if (itS != s_coopStaged.end())
+		if (IActor* pActor = pActors->GetActor(itS->second))
+			if (pActor->IsPlayer() && pActor->GetHealth() > 0 && static_cast<CPlayer*>(pActor)->IsStaged())
+				return itS->second;
+	return 0;
+}
 
 class CFlowPlayerStagingNode : public CFlowBaseNode
 {
@@ -75,6 +107,9 @@ public:
 		switch (event)
 		{
 		case eFE_Initialize:
+			// (a graph started again, at a level start or a load: whom it
+			// staged before is no more its business)
+			s_coopStaged.erase(pActInfo->pGraph);
 			break;
 		case eFE_Activate:
 			if (IsPortActive(pActInfo, EIP_Trigger))
@@ -83,7 +118,29 @@ public:
 				const bool localSpace = GetPortBool(pActInfo, EIP_LocalSpace);
 				const float rangeH = GetPortFloat(pActInfo, EIP_LimitYaw);
 				const float rangeV = GetPortFloat(pActInfo, EIP_LimitPitch);
+				// Crysis Coop: an unstage goes to the player this graph staged.
+				// The graph's player (the closest one, not in a cutscene) is
+				// chosen again twice a second, and staging (the view limits,
+				// the "no_move" lock) acts on the local player only
+				// (CPlayer::StagePlayer): Harbor's intro locked the host while
+				// he was alone, at its end the companion had joined and the
+				// unlock went to it - the host could not move again (the
+				// user's game, 2026-10-24)
 				CActor *pPlayerActor = CoopGraphPlayer(pActInfo->pGraph);
+				if (gEnv->bServer && CoopAI::IsCoopSession())
+				{
+					const bool unstage = !GetPortBool(pActInfo, EIP_Lock) && (dir.len2() <= 0.01f || iszero(rangeH) || iszero(rangeV));
+					std::map<IFlowGraph*, EntityId>::iterator itS = s_coopStaged.find(pActInfo->pGraph);
+					if (unstage && itS != s_coopStaged.end())
+					{
+						IActor* pStaged = g_pGame->GetIGameFramework()->GetIActorSystem()->GetActor(itS->second);
+						if (pStaged && pStaged->IsPlayer())
+							pPlayerActor = static_cast<CActor*>(pStaged);
+						s_coopStaged.erase(itS);
+					}
+					else if (!unstage && pPlayerActor)
+						s_coopStaged[pActInfo->pGraph] = pPlayerActor->GetEntityId();
+				}
 				if (pPlayerActor)
 				{
 					CPlayer::SStagingParams stagingParams;
@@ -116,6 +173,12 @@ public:
 						!iszero(stagingParams.vLimitRangeH) && 
 						!iszero(stagingParams.vLimitRangeV)) );
 					pPlayer->StagePlayer(bActive, &stagingParams);
+					if (CoopAI::IsCoopSession())
+					{
+						CActor* pGraphPlayer = CoopGraphPlayer(pActInfo->pGraph);
+						CryLogAlways("[CoopStage] %s %s (%s; the graph's player %s)", bActive ? "staged" : "unstaged", pPlayer->GetEntity()->GetName(),
+							stagingParams.bLocked ? "locked" : bActive ? "view limits" : "free", pGraphPlayer ? pGraphPlayer->GetEntity()->GetName() : "-");
+					}
 
 					/*
 					SActorParams* pActorParams = pPlayerActor->GetActorParams();
@@ -221,6 +284,9 @@ public:
 	{
 		switch (event)
 		{
+		case eFE_Initialize:
+			s_coopLinked.erase(pActInfo->pGraph);
+			break;
 		case eFE_Activate:
 			const int nDrawPlayer = GetPortInt(pActInfo, EIP_DrawPlayer);
 			if (IsPortActive(pActInfo, EIP_Link))
@@ -240,13 +306,29 @@ public:
 								pActorStats->isHidden = false;
 						}
 						pPlayerActor->LinkToEntity(pEntity->GetId());
+						if (gEnv->bServer && CoopAI::IsCoopSession())
+						{
+							s_coopLinked[pActInfo->pGraph] = pPlayerActor->GetEntityId();
+							CryLogAlways("[CoopStage] linked %s to %s", pPlayerActor->GetEntity()->GetName(), pEntity->GetName());
+						}
 						ActivateOutput(pActInfo, EOP_Linked, true);
 					}
 				}
 			}
 			if (IsPortActive(pActInfo, EIP_Unlink))
 			{
-				CActor *pPlayerActor = CoopGraphPlayer(pActInfo->pGraph);
+				// (the player this graph linked, while he is still linked)
+				CActor *pPlayerActor = 0;
+				std::map<IFlowGraph*, EntityId>::iterator itL = s_coopLinked.find(pActInfo->pGraph);
+				if (itL != s_coopLinked.end())
+				{
+					IActor* pLinked = g_pGame->GetIGameFramework()->GetIActorSystem()->GetActor(itL->second);
+					if (pLinked && pLinked->IsPlayer() && pLinked->GetLinkedEntity())
+						pPlayerActor = static_cast<CActor*>(pLinked);
+					s_coopLinked.erase(itL);
+				}
+				if (!pPlayerActor)
+					pPlayerActor = CoopGraphPlayer(pActInfo->pGraph);
 				if (pPlayerActor)
 				{
 					SActorStats* pActorStats = pPlayerActor->GetActorStats();
@@ -258,6 +340,8 @@ public:
 							pActorStats->isHidden = false;
 					}
 					pPlayerActor->LinkToEntity(0, GetPortBool(pActInfo, EIP_KeepTransform));
+					if (CoopAI::IsCoopSession())
+						CryLogAlways("[CoopStage] unlinked %s", pPlayerActor->GetEntity()->GetName());
 					// a joined player: his own machine puts him where the link left him
 					if (gEnv->bServer && pPlayerActor->GetChannelId() && pPlayerActor != gEnv->pGame->GetIGameFramework()->GetClientActor())
 						if (CGameRules* pRules = g_pGame->GetGameRules())

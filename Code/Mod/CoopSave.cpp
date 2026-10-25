@@ -22,8 +22,10 @@
 #include "CoopCloud.h"
 #include "CoopRelay.h"
 #include "Game.h"
+#include "GameActions.h"
 #include "GameRules.h"
 #include "Item.h"
+#include "Player.h"
 #include "IActorSystem.h"
 #include "IItemSystem.h"
 #include "ILevelSystem.h"
@@ -72,6 +74,8 @@ namespace
 	// the 10 s after a load the world settles in (see Settle)
 	float s_settleUntil = -1.0f, s_settleAt = 0.0f;
 	float s_shieldUntil = -1.0f;    // coop_load_shield is on till then (the first seconds after a load)
+	float s_noMoveCheckUntil = -1.0f;    // a saved "no_move" with no staging is put off till then (ResyncNoMove)
+	float s_colliderCheckUntil = -1.0f;  // a saved collider off is given back till then (ResyncCollider)
 	int s_sweepFrames = 0;          // ClearDanglingPhysics after a load: frames done
 	float s_sweepAt = 0.0f;         // and when next
 	std::set<EntityId> s_settleTold;
@@ -526,6 +530,71 @@ namespace
 			for (size_t j = i + 1; j < out.size(); ++j)
 				if (out[j].stamp > out[i].stamp)
 					std::swap(out[i], out[j]);
+	}
+
+	// "no_move" belongs to a staging (Game:PlayerStaging, CPlayer::StagePlayer):
+	// after a load, with the host not staged locked, it is off. 0.11.46 saved
+	// Harbor's harbor_01 with the intro's lock still on (its unlock had gone to
+	// the companion): every load of it left the host unable to move (the
+	// user's game, 2026-10-24). CPlayer::Serialize drops such a staging; this
+	// puts off a filter left on without one
+	void ResyncNoMove(const char* when)
+	{
+		// (by its name, and the game's own object too)
+		CPlayer* pHost = static_cast<CPlayer*>(g_pGame->GetIGameFramework()->GetClientActor());
+		IActionMapManager* pAM = g_pGame->GetIGameFramework()->GetIActionMapManager();
+		if (pHost && pAM && pAM->IsFilterEnabled("no_move") && !pHost->IsStagingLocked())
+		{
+			IActionFilter* pOwn = g_pGameActions ? g_pGameActions->FilterNoMove() : 0;
+			const bool own = pOwn && pOwn->Enabled();
+			pAM->EnableFilter("no_move", false);
+			if (pOwn)
+				pOwn->Enable(false);
+			static int s_told = 0;
+			if (++s_told <= 5)
+				CryLogAlways("[CoopStage] %s: \"no_move\" was on with %s not staged: off (the game's own filter %s, now %s)", when,
+					pHost->GetEntity()->GetName(), own ? "on" : "off", pAM->IsFilterEnabled("no_move") ? "still on" : "off");
+		}
+	}
+
+	// The host's collider as a level graph left it: Harbor's intro takes it
+	// away (AnimatedCharacter:ColliderMode Disabled, the flow graph's layer)
+	// and gives it back at its end; 0.11.46 gave it back to the companion and
+	// saved harbor_01 so - after every load of it the host walked on the air
+	// at the intro's height (the user's game, 2026-10-25). A load ends any
+	// scripted scene (no cutscene running): a collider off is given back. (The
+	// animated character puts the saved mode on in its next updates, after
+	// the load: the first 10 s, Update; the flow graph's layer first, the
+	// script's if that was not it)
+	// (not in a vehicle's seat or linked to something: their own layer keeps
+	// the collider off there)
+	int s_colliderTries = 0;
+	void ResyncCollider()
+	{
+		CPlayer* pHost = static_cast<CPlayer*>(g_pGame->GetIGameFramework()->GetClientActor());
+		IAnimatedCharacter* pAC = pHost ? pHost->GetAnimatedCharacter() : 0;
+		IActionMapManager* pAM = g_pGame->GetIGameFramework()->GetIActionMapManager();
+		if (!pAC || s_colliderTries < 0)
+			return;
+		const bool off = pAC->GetPhysicalColliderMode() == eColliderMode_Disabled;
+		if (s_colliderTries > 0 && !off)
+		{
+			CryLogAlways("[CoopStage] after the load: %s's collider was off (a level graph's): given back on the %s layer", pHost->GetEntity()->GetName(),
+				s_colliderTries <= 2 ? "flow graph" : "script");
+			s_colliderTries = -1;
+			return;
+		}
+		if (!off || pHost->GetSpectatorMode() != 0 || pHost->GetLinkedEntity() || (pAM && pAM->IsFilterEnabled("cutscene")))
+			return;
+		if (s_colliderTries >= 6)
+		{
+			CryLogAlways("[CoopStage] after the load: %s's collider stays off (not a level graph's)", pHost->GetEntity()->GetName());
+			s_colliderTries = -1;
+			return;
+		}
+		const EColliderModeLayer layer = s_colliderTries < 2 ? eColliderModeLayer_FlowGraph : eColliderModeLayer_Script;
+		pAC->RequestPhysicalColliderMode(eColliderMode_Undefined, layer, "CoopSave::ResyncCollider");
+		++s_colliderTries;
 	}
 
 	// the progress of mod 0.3 (one campaign, no id) becomes a campaign
@@ -2293,6 +2362,12 @@ namespace
 		s_sweepAt = 0.0f;
 		s_settleTold.clear();
 		s_settleSlowed = 0;
+		// (and the first 30 s after it, Update: whatever the load puts back late)
+		ResyncNoMove("after the load");
+		s_noMoveCheckUntil = gEnv->pTimer->GetAsyncCurTime() + 30.0f;
+		s_colliderCheckUntil = gEnv->pTimer->GetAsyncCurTime() + 10.0f;
+		s_colliderTries = 0;
+		ResyncCollider();
 		// where the team goes back to when everybody is down
 		CoopRevive::OnCheckpoint("loaded");
 	}
@@ -2759,6 +2834,20 @@ void CoopSave::Update(float frameTime)
 	UpdateContinue();
 	if (gEnv->bServer && gEnv->pPhysicalWorld)
 		Settle();
+	if (gEnv->bServer && s_noMoveCheckUntil >= 0.0f)
+	{
+		if (gEnv->pTimer->GetAsyncCurTime() > s_noMoveCheckUntil)
+			s_noMoveCheckUntil = -1.0f;
+		else
+			ResyncNoMove("after the load");
+	}
+	if (gEnv->bServer && s_colliderCheckUntil >= 0.0f)
+	{
+		if (gEnv->pTimer->GetAsyncCurTime() > s_colliderCheckUntil)
+			s_colliderCheckUntil = -1.0f;
+		else
+			ResyncCollider();
+	}
 	if (!gEnv->bServer || s_readyLevel.empty())
 		return;
 	IGameFramework* pFramework = g_pGame->GetIGameFramework();

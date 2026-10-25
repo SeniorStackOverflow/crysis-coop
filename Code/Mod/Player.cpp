@@ -4393,6 +4393,19 @@ void CPlayer::FullSerialize( TSerialize ser )
 		{
 			SStagingParams stagingParams;
 			stagingParams.Serialize(ser);
+			// Crysis Coop: a checkpoint brings no staging back (the view
+			// limits and "no_move" lock of an intro, unstaged by the level
+			// long before): 0.11.46 saved Harbor's intro lock into harbor_01
+			// (its unlock had gone to the companion), every load of it left
+			// the host unable to move (the user's game, 2026-10-24). (By the
+			// level: during the load the server plays it as single player,
+			// IsCoopSession is false - the first fix never ran)
+			ILevel* pLevel = g_pGame->GetIGameFramework()->GetILevelSystem()->GetCurrentLevel();
+			if (stagingParams.bActive && pLevel && pLevel->GetLevelInfo() && CoopAI::IsCoopLevelName(pLevel->GetLevelInfo()->GetName()))
+			{
+				CryLogAlways("[CoopStage] the save had %s staged (%s): not brought back", GetEntity()->GetName(), stagingParams.bLocked ? "locked" : "view limits");
+				stagingParams = SStagingParams();
+			}
 			if (stagingParams.bActive || stagingParams.bActive != m_stagingParams.bActive)
 				StagePlayer(stagingParams.bActive, &stagingParams);
 		}

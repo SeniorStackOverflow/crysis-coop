@@ -719,7 +719,9 @@ public:
 		}
 	};
 
-	void StagePlayer(bool bStage, SStagingParams* pStagingParams = 0); 
+	void StagePlayer(bool bStage, SStagingParams* pStagingParams = 0);
+	bool IsStagingLocked() const { return m_stagingParams.bLocked; }
+	bool IsStaged() const { return m_stagingParams.bActive; }
 
 	void NotifyObjectGrabbed(bool bIsGrab, EntityId objectId, bool bIsNPC, bool bIsTwoHanded = false); // called from OffHand.cpp. bIsGrab always true atm
 

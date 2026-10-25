@@ -14,6 +14,9 @@
 #include "Actor.h"
 #include "GameRules.h"
 
+// the player a graph staged or linked and still holds (FlowPlayerStagingNode.cpp)
+EntityId CoopGraphHeldPlayer(IFlowGraph* pGraph);
+
 class CFlowNode_CoopLocalPlayer : public CFlowBaseNode
 {
 public:
@@ -113,6 +116,13 @@ private:
 	EntityId CoopPlayer(SActivationInfo* pActInfo) const
 	{
 		const EntityId host = LocalPlayer();
+		// (a player this graph holds - staged or linked by it - stays its
+		// player till it lets him go: every node of the scene acts on him.
+		// Fleet's suit upgrade links the host to the chair for 129 s, no
+		// cutscene; a friend walking nearer took the graph's player and the
+		// collider the scene gives back at its end went to him, a review)
+		if (const EntityId held = CoopGraphHeldPlayer(pActInfo->pGraph))
+			return held;
 		IEntity* pGraphEntity = gEnv->pEntitySystem->GetEntity(pActInfo->pGraph->GetGraphEntity(0));
 		if (!pGraphEntity)
 			return m_output ? m_output : host;
@@ -123,7 +133,13 @@ private:
 		IActorIteratorPtr pIt = g_pGame->GetIGameFramework()->GetIActorSystem()->CreateActorIterator();
 		while (IActor* pActor = pIt->Next())
 		{
-			if (!pActor->IsPlayer() || pActor->GetHealth() <= 0 || static_cast<CActor*>(pActor)->GetSpectatorMode() != 0)
+			// (a player watching a cutscene is still in the world: Harbor's
+			// intro took the host's collider away and gave it back to the
+			// companion, who had joined meanwhile and was the only one not
+			// in a spectator mode - the host walked on the air at the
+			// intro's height from then on, the user's game of 2026-10-25)
+			const uint8 spectator = static_cast<CActor*>(pActor)->GetSpectatorMode();
+			if (!pActor->IsPlayer() || pActor->GetHealth() <= 0 || (spectator != CActor::eASM_None && spectator != CActor::eASM_Cutscene))
 				continue;
 			const float d = (pActor->GetEntity()->GetWorldPos() - center).GetLength();
 			if (pActor->GetEntityId() == m_output)
