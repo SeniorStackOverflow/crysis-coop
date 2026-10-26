@@ -2066,6 +2066,136 @@ void CActor::ProfileChanged( uint8 newProfile )
 	}
 }
 
+// Crysis Coop testing (coop_test_physnet <entity name>, each machine its
+// own): that entity's physics aspect as this machine writes (server) or
+// reads (client) it, and once a second where its entity and its physics are
+static bool CoopTestPhysNetTraced(IEntity* pEntity)
+{
+	static ICVar* pVar = 0;
+	if (!pVar && gEnv->pConsole)
+		pVar = gEnv->pConsole->GetCVar("coop_test_physnet");
+	const char* name = pVar ? pVar->GetString() : 0;
+	return name && *name && pEntity && !stricmp(name, pEntity->GetName());
+}
+
+static Vec3 CoopPhysPos(IPhysicalEntity* pPE)
+{
+	pe_status_pos sp;
+	if (pPE && pPE->GetStatus(&sp))
+		return sp.pos;
+	return Vec3(ZERO);
+}
+
+// Crysis Coop (client): a snapshot that puts another player's or soldier's
+// copy somewhere else (the server jumped him: MovePlayer, a scene, a script)
+// moves only the copy's physics. The entity follows its physics on a physics
+// step, and a sleeping copy does not step: the companion's game kept the host
+// 456 m off where he had stood before the jump while the copy's physics was
+// already on the new spot. The entity is put where its physics is, once the
+// snapshot has moved it (now and then a frame after the read: the copy is
+// checked for a second, CoopFollowPendingPhysics)
+namespace
+{
+	struct SCoopFollow { EntityId id; Vec3 before; float time; };
+	SCoopFollow s_coopFollow[32];
+}
+
+static bool CoopFollowEnabled()
+{
+	static ICVar* pVar = 0;
+	if (!pVar && gEnv->pConsole)
+		pVar = gEnv->pConsole->GetCVar("coop_net_follow_physics");
+	return !pVar || pVar->GetIVal();
+}
+
+// true when nothing is left to wait for (an awake copy's steps move its entity)
+static bool CoopFollowSleepingPhysics(IEntity* pEntity, IPhysicalEntity* pPE, const Vec3& before)
+{
+	pe_status_awake sa;
+	if (!pPE)
+		return false;
+	if (pPE->GetStatus(&sa))
+		return true;
+	const Vec3 p = CoopPhysPos(pPE);
+	if (p.IsZero() || p.GetDistance(before) < 0.01f)
+		return false;
+	const float d = p.GetDistance(pEntity->GetWorldPos());
+	if (d >= 0.1f)
+	{
+		if (d >= 1.0f)
+			CryLogAlways("[CoopNet] %s put %.0f m away by the server (%.0f,%.0f,%.0f): this game's copy follows its sleeping physics", pEntity->GetName(), d, p.x, p.y, p.z);
+		pEntity->SetPos(p, ENTITY_XFORM_PHYSICS_STEP);
+	}
+	return true;
+}
+
+static void CoopNoteSnapshotRead(IEntity* pEntity, IPhysicalEntity* pPE, const Vec3& before)
+{
+	if (!CoopFollowEnabled())
+		return;
+	const EntityId id = pEntity->GetId();
+	const float now = gEnv->pTimer->GetCurrTime();
+	SCoopFollow* pFree = 0;
+	SCoopFollow* pOldest = &s_coopFollow[0];
+	for (int i = 0; i < 32; ++i)
+	{
+		SCoopFollow& e = s_coopFollow[i];
+		if (e.id == id)
+		{
+			// (still waiting since an earlier read: from where it was then)
+			if (now - e.time > 1.0f)
+				e.before = before;
+			if (CoopFollowSleepingPhysics(pEntity, pPE, e.before))
+				e.id = 0;
+			else
+				e.time = now;
+			return;
+		}
+		if (!e.id || now - e.time > 1.0f)
+			pFree = pFree ? pFree : &e;
+		if (e.time < pOldest->time)
+			pOldest = &e;
+	}
+	if (CoopFollowSleepingPhysics(pEntity, pPE, before))
+		return;
+	SCoopFollow& e = pFree ? *pFree : *pOldest;
+	e.id = id;
+	e.before = before;
+	e.time = now;
+}
+
+// (client, each frame from the copy's CPlayer::Update)
+void CoopFollowPendingPhysics(IEntity* pEntity)
+{
+	const EntityId id = pEntity->GetId();
+	for (int i = 0; i < 32; ++i)
+	{
+		SCoopFollow& e = s_coopFollow[i];
+		if (e.id != id)
+			continue;
+		if (gEnv->pTimer->GetCurrTime() - e.time > 1.0f || CoopFollowSleepingPhysics(pEntity, pEntity->GetPhysics(), e.before))
+			e.id = 0;
+		return;
+	}
+}
+
+void CoopTestPhysNetSample(IEntity* pEntity, float frameTime)
+{
+	static float s_t = 0.0f;
+	if (!CoopTestPhysNetTraced(pEntity) || (s_t += frameTime) < 1.0f)
+		return;
+	s_t = 0.0f;
+	IPhysicalEntity* pPE = pEntity->GetPhysics();
+	const Vec3 e = pEntity->GetWorldPos();
+	const Vec3 p = CoopPhysPos(pPE);
+	pe_status_awake sa;
+	pe_status_living sl;
+	const int living = pPE && pPE->GetType() == PE_LIVING && pPE->GetStatus(&sl);
+	CryLogAlways("[CoopPhysNet] %s %s: entity (%.2f,%.2f,%.2f) physics (%.2f,%.2f,%.2f) type %d awake %d%s", gEnv->bServer ? "server" : "client", pEntity->GetName(),
+		e.x, e.y, e.z, p.x, p.y, p.z, pPE ? pPE->GetType() : -1, pPE ? pPE->GetStatus(&sa) : -1,
+		living ? (sl.bFlying ? " flying" : " on ground") : "");
+}
+
 bool CActor::NetSerialize( TSerialize ser, EEntityAspects aspect, uint8 profile, int pflags )
 {
 	CoopNetSerTrace(GetEntity(), (int)aspect, (int)profile, ser.IsReading());
@@ -2121,10 +2251,13 @@ bool CActor::NetSerialize( TSerialize ser, EEntityAspects aspect, uint8 profile,
 			return true;
 
 		IEntityPhysicalProxy * pEPP = (IEntityPhysicalProxy *) GetEntity()->GetProxy(ENTITY_PROXY_PHYSICS);
+		const bool trace = CoopTestPhysNetTraced(GetEntity());
 		if (ser.IsWriting())
 		{
 			if (!pEPP || !pEPP->GetPhysicalEntity() || pEPP->GetPhysicalEntity()->GetType() != type)
 			{
+				if (trace)
+					CryLogAlways("[CoopPhysNet] write %s profile %d: garbage (physics type %d, wanted %d)", GetEntity()->GetName(), (int)profile, pEPP && pEPP->GetPhysicalEntity() ? pEPP->GetPhysicalEntity()->GetType() : -1, (int)type);
 				gEnv->pPhysicalWorld->SerializeGarbageTypedSnapshot( ser, type, 0 );
 				return true;
 			}
@@ -2135,11 +2268,24 @@ bool CActor::NetSerialize( TSerialize ser, EEntityAspects aspect, uint8 profile,
 			// (not physicalized, ragdoll, sleeping...); consume the snapshot
 			// exactly as the writer produced it instead of desynchronising
 			// the rest of the packet
+			if (trace)
+				CryLogAlways("[CoopPhysNet] read %s profile %d: skipped (physics type %d, wanted %d)", GetEntity()->GetName(), (int)profile, pEPP && pEPP->GetPhysicalEntity() ? pEPP->GetPhysicalEntity()->GetType() : -1, (int)type);
 			gEnv->pPhysicalWorld->SerializeGarbageTypedSnapshot( ser, type, 0 );
 			return true;
 		}
 
+		const bool follow = ser.IsReading() && !gEnv->bServer && !IsClient() && type == PE_LIVING;
+		const Vec3 physBefore = trace || follow ? CoopPhysPos(pEPP->GetPhysicalEntity()) : Vec3(ZERO);
 		pEPP->SerializeTyped( ser, type, pflags );
+		if (follow)
+			CoopNoteSnapshotRead(GetEntity(), pEPP->GetPhysicalEntity(), physBefore);
+		if (trace)
+		{
+			const Vec3 a = CoopPhysPos(pEPP->GetPhysicalEntity());
+			const Vec3 e = GetEntity()->GetWorldPos();
+			CryLogAlways("[CoopPhysNet] %s %s profile %d flags 0x%x: physics (%.2f,%.2f,%.2f) -> (%.2f,%.2f,%.2f), entity (%.2f,%.2f,%.2f)", ser.IsReading() ? "read" : "write",
+				GetEntity()->GetName(), (int)profile, pflags, physBefore.x, physBefore.y, physBefore.z, a.x, a.y, a.z, e.x, e.y, e.z);
+		}
 	}
 
 	return true;

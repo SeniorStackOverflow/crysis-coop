@@ -270,6 +270,12 @@ bool CPlayer::Init(IGameObject * pGameObject)
 			pRenderNode->SetRndFlags(ERF_REGISTER_BY_POSITION,true);
 	}
 
+	// Crysis Coop: see CoopFollowSleepingPhysics, CoopTestPhysNetSample (Actor.cpp)
+	if (gEnv->pConsole && !gEnv->pConsole->GetCVar("coop_net_follow_physics"))
+		gEnv->pConsole->RegisterInt("coop_net_follow_physics", 1, VF_NOT_NET_SYNCED, "Crysis Coop (client): 1 = a player or soldier the server put somewhere else (a scene, a script) is seen there at once, also when he then stands still (the copy follows its sleeping physics)");
+	if (gEnv->pConsole && !gEnv->pConsole->GetCVar("coop_test_physnet"))
+		gEnv->pConsole->RegisterString("coop_test_physnet", "", VF_NOT_NET_SYNCED, "Crysis Coop testing: an entity's name: its physics aspect as this machine writes or reads it, and once a second where its entity and physics are");
+
 	return true;
 }
 
@@ -746,6 +752,9 @@ void CPlayer::CoopTraceUpperBody(IAnimationGraphState* pGraph)
 	}
 }
 
+void CoopTestPhysNetSample(IEntity* pEntity, float frameTime); // Actor.cpp
+void CoopFollowPendingPhysics(IEntity* pEntity); // Actor.cpp
+
 void CPlayer::Update(SEntityUpdateContext& ctx, int updateSlot)
 {
 	FUNCTION_PROFILER(GetISystem(), PROFILE_GAME);
@@ -753,6 +762,13 @@ void CPlayer::Update(SEntityUpdateContext& ctx, int updateSlot)
 	IEntityRenderProxy* pRenderProxy = (IEntityRenderProxy*)(GetEntity()->GetProxy(ENTITY_PROXY_RENDER));
 	if ((pRenderProxy == NULL) || !pRenderProxy->IsCharactersUpdatedBeforePhysics())
 		PrePhysicsUpdate();
+
+	// Crysis Coop testing: see CoopTestPhysNetSample
+	if (updateSlot == 0)
+		CoopTestPhysNetSample(GetEntity(), ctx.fFrameTime);
+	// Crysis Coop (client): see CoopFollowPendingPhysics
+	if (updateSlot == 0 && !gEnv->bServer && !IsClient())
+		CoopFollowPendingPhysics(GetEntity());
 
 	IEntity* pEnt = GetEntity();
 	if (pEnt->IsHidden() && !(GetEntity()->GetFlags() & ENTITY_FLAG_UPDATE_HIDDEN))
