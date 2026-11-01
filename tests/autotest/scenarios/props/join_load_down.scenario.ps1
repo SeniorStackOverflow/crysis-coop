@@ -26,6 +26,19 @@
             $cp = if ($c) { [pscustomobject]@{ X = [double]$c.Match.Groups[1].Value; Y = [double]$c.Match.Groups[2].Value; Z = [double]$c.Match.Groups[3].Value } } else { $null }
             return @($hp, $cp)
         }
+        # (where it lies at last: a round thing can stop and roll on, and while
+        # it rolls the two games' answers are a moment apart)
+        function Wait-Settled([string]$tag, [double]$within = 40) {
+            $deadline = (Get-Date).AddSeconds($within)
+            $w = Get-Where $tag
+            while ((Get-Date) -lt $deadline) {
+                Pause-Game 3
+                $prev = $w[0]
+                $w = Get-Where $tag
+                if ($prev -and $w[0] -and (Dist $prev $w[0]) -lt 0.02) { break }
+            }
+            return $w
+        }
         Step "the host throws the barrel" {
             Send-Game host "coop_god 1"
             Pause-Game 15
@@ -61,8 +74,7 @@
             Send-Game host "coop_test_key use 0"
             $rest = Wait-Log host ('^\[CoopProp\] ' + [regex]::Escape($n) + ' \(\d+\) rests at') 20 $m
             Require ($null -ne $rest) "it was thrown and came to rest: $(if ($rest) { $rest.Text })"
-            Pause-Game 2
-            $w = Get-Where "thrown"
+            $w = Wait-Settled "thrown"
             Check ((Dist $w[0] $script:base) -gt 3.0) ("it lies {0:N1} m from where it was" -f (Dist $w[0] $script:base))
             Check ((Dist $w[0] $w[1]) -lt 0.3) ("in both games at the same spot ({0:N2} m apart)" -f (Dist $w[0] $w[1]))
             $script:thrown = $w[0]
@@ -114,8 +126,7 @@
             Send-Game host "coop_god 1"
             $rest = Wait-Log host ('^\[CoopProp\] ' + [regex]::Escape($n) + ' \(\d+\) rests at') 20 $m
             Check ($null -ne $rest) "it came to rest: $(if ($rest) { $rest.Text })"
-            Pause-Game 3
-            $w = Get-Where "dropped"
+            $w = Wait-Settled "dropped"
             Require ($w[0] -and $w[1]) "the barrel in both games"
             Check ((Dist $w[0] $w[1]) -lt 0.3) ("in both games at the same spot ({0:N2} m apart)" -f (Dist $w[0] $w[1]))
             $held = Find-Log companion ('^\[CoopAgent\] (holds|no longer holds) ' + [regex]::Escape($n)) $m -Last

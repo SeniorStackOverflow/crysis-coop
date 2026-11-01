@@ -27,7 +27,8 @@
 // - a throw or a drop is made in the holder's game (single player's speeds)
 //   and sent with the thing's place, speed and spin: everybody starts the
 //   same flight, the server sends it on (10 a second) and where it comes to
-//   rest; a late joiner gets where the moved things lie.
+//   rest, and again if it moves after that; a late joiner gets where the moved
+//   things lie.
 // Soldiers (grabbing them), rocks of the ground and pieces of broken things
 // stay out: none of them is the same on every machine.
 namespace
@@ -53,8 +54,23 @@ namespace
 	{
 		float since, sentAt, slowSince;
 		bool quiet;	// only where it comes to rest (settling after a load, not thrown)
+		int again;	// the flights it had since a hand last let go of it
 	};
 	std::map<EntityId, SFlight> s_flights;
+
+	// the server: where the games were last told a thing rests. At rest is only
+	// what it does at that moment: a barrel rolling up a slope is asleep for an
+	// instant at the turn, by the physics' own word, and rolls back (2.42 m off
+	// in the joined game, the test), somebody walks into one that lies there
+	struct SRested
+	{
+		Vec3 pos;
+		bool quiet;       // a quiet flight's: moving again it stays quiet
+		int again;
+		float watchFrom;  // (later and later for one that never settles, drifting in a river)
+	};
+	std::map<EntityId, SRested> s_rested;
+	float s_restedCheckAt = 0.0f;
 
 	std::set<EntityId> s_touched;              // the server: moved by a hand (a joiner, a load)
 	EntityId s_dropWhenHeld = 0;               // the local hand lets go of it once the pick-up is over
@@ -396,7 +412,7 @@ namespace
 		p.w = w;
 		p.seq = NextSeq(prop);
 		SendAll(p);
-		SFlight f = { Now(), Now(), -1.0f, false };
+		SFlight f = { Now(), Now(), -1.0f, false, 0 };
 		s_flights[prop] = f;
 		s_touched.insert(prop);
 		static const char* const s_modes[] = { "throws", "drops", "lets go of" };
@@ -426,6 +442,36 @@ namespace
 		if (s_holds.count(prop))
 			ServerRelease(prop, CoopProps::eR_Forced, pEntity ? pEntity->GetWorldPos() : Vec3(ZERO), pEntity ? pEntity->GetWorldRotation() : Quat(IDENTITY),
 				Vec3(ZERO), Vec3(ZERO), pEntity != 0, why);
+	}
+
+	// a thing the games were told rests moved after all (5 cm; a turn on the
+	// spot alone is no news, a wheel among others did that 43 times in one game):
+	// its flight again, and where it comes to rest again
+	void WatchRested(float now)
+	{
+		if (now < s_restedCheckAt)
+			return;
+		s_restedCheckAt = now + 0.25f;
+		for (std::map<EntityId, SRested>::iterator it = s_rested.begin(); it != s_rested.end();)
+		{
+			const EntityId prop = it->first;
+			const SRested& r = it->second;
+			IEntity* pEntity = gEnv->pEntitySystem->GetEntity(prop);
+			if (pEntity && (now < r.watchFrom || s_holds.count(prop) || s_flights.count(prop) || pEntity->GetWorldPos().GetSquaredDistance(r.pos) <= 0.0025f))
+			{
+				++it;
+				continue;
+			}
+			if (!pEntity || !CoopProps::Eligible(pEntity))
+			{
+				s_rested.erase(it++);
+				continue;
+			}
+			CryLogAlways("[CoopProp] %s (%u) moves again, %.2f m from where it rested: sent on", pEntity->GetName(), prop, pEntity->GetWorldPos().GetDistance(r.pos));
+			SFlight f = { now, now, -1.0f, r.quiet, r.again + 1 };
+			s_flights[prop] = f;
+			++it;
+		}
 	}
 
 	void ServerUpdate()
@@ -509,14 +555,21 @@ namespace
 					pRules->CoopSendPropState(p, 0);
 			}
 			if (rest)
-				CryLogAlways("[CoopProp] %s (%u) rests at %.2f %.2f %.2f (%.1f s after it was let go)", pEntity->GetName(), it->first, p.pos.x, p.pos.y, p.pos.z, now - f.since);
+				CryLogAlways("[CoopProp] %s (%u) rests at %.2f %.2f %.2f (%.1f s after it %s; %s, %.2f m/s, spin %.2f)", pEntity->GetName(), it->first, p.pos.x, p.pos.y, p.pos.z, now - f.since,
+					f.again ? "moved again" : "was let go", asleep ? "asleep" : "awake", dyn.v.GetLength(), dyn.w.GetLength());
 			else if (tooLong)
 				CryLogAlways("[CoopProp] %s (%u) still moves a minute after it was let go: its last state sent", pEntity->GetName(), it->first);
 			if (rest || tooLong)
+			{
 				landed.push_back(it->first);
+				// (one still moving goes on without states: where it comes to rest)
+				const SRested r = { p.pos, f.quiet || tooLong, f.again, now + CLAMP((float)f.again, 0.0f, 30.0f) };
+				s_rested[it->first] = r;
+			}
 		}
 		for (size_t i = 0; i < landed.size(); ++i)
 			s_flights.erase(landed[i]);
+		WatchRested(now);
 		for (size_t i = 0; i < s_restLater.size();)
 		{
 			if (now < s_restLater[i].at)
@@ -570,12 +623,21 @@ namespace
 			// a thousand messages a second)
 			if (!s_flights.count(prop))
 			{
-				SFlight f = { Now(), Now(), -1.0f, true };
+				SFlight f = { Now(), Now(), -1.0f, true, 0 };
 				s_flights[prop] = f;
 			}
 		}
 		else
+		{
 			reached = pRules->CoopSendProp(p, channel);
+			// (one game told, of a thing already watched: what the others were
+			// told stands, the watch goes by that)
+			if (!channel || !s_rested.count(prop))
+			{
+				const SRested r = { p.pos, false, 0, Now() };
+				s_rested[prop] = r;
+			}
+		}
 		return reached;
 	}
 
@@ -1028,6 +1090,7 @@ void CoopProps::Reset()
 {
 	s_holds.clear();
 	s_flights.clear();
+	s_rested.clear();
 	s_touched.clear();
 	s_seq.clear();
 	s_unignore.clear();
@@ -1074,6 +1137,7 @@ void CoopProps::BeforeLoad()
 		CryLogAlways("[CoopProp] a load: %d things out of the players' hands", (int)s_holds.size());
 	s_holds.clear();
 	s_flights.clear();
+	s_rested.clear();
 	s_unignore.clear();
 	s_restLater.clear();
 	s_local = SLocal();

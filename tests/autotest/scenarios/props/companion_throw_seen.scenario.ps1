@@ -71,6 +71,13 @@
             Require ($null -ne $thrown) "the host's game: it threw it: $(if ($thrown) { $thrown.Text } else { 'no line' })"
             $restH = Wait-Log host ('^\[CoopProp\] ' + [regex]::Escape($n) + ' \(\d+\) rests at') 20 $m
             $restC = Wait-Log companion ('^\[CoopProp\] ' + [regex]::Escape($n) + ' \(\d+\) rests at') 20 $m
+            # (till it lies still at last: it can stop and roll on, the other game following)
+            $deadline = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $deadline) {
+                Pause-Game 1
+                $s = @(Get-PW host $m)
+                if ($s.Count -ge 30 -and (Dist $s[-30] $s[-1]) -lt 0.02) { break }
+            }
             Pause-Game 2
             Send-Game host '#PW.on=false'
             Send-Game companion '#PW.on=false'
