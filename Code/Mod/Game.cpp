@@ -619,6 +619,8 @@ void CGame::OnSaveGame(ISaveGame* pSaveGame)
 	}
 
 	CoopSave::OnEngineSave(pSaveGame->GetFileName());
+	if (CoopSave::MarkSaveDone(pSaveGame->GetFileName()))
+		pSaveGame->AddMetadata("CoopSaveDone", 1);
 
 	//write file to profile (a coop checkpoint is not the single player's last save)
 	if(m_pPlayerProfileManager && !CoopSave::IsCoopSaveName(pSaveGame->GetFileName()))
@@ -648,6 +650,7 @@ void CGame::OnSaveGame(ISaveGame* pSaveGame)
 void CGame::OnLoadGame(ILoadGame* pLoadGame)
 {
 	CoopAI::ResetHitchTimer();
+	CoopSave::OnEngineLoad(pLoadGame);
 	int difficulty = g_pGameCVars->g_difficultyLevel;
 	pLoadGame->GetMetadata("sp_difficulty", difficulty);
 	if(difficulty != g_pGameCVars->g_difficultyLevel)
@@ -691,6 +694,7 @@ void CGame::OnActionEvent(const SActionEvent& event)
     GameChannelDestroyed(event.m_value == 1);
     break;
   case eAE_disconnected:
+    CoopAgent::OnDisconnected(event.m_value);
     CoopAI::OnGameEnded();
     CoopRelay::OnDisconnected(event.m_value, event.m_description);
     break;

@@ -20,6 +20,8 @@
 #include "OffHand.h"
 #include "Item.h"
 #include "AmmoPickup.h"
+#include "WeaponSystem.h"
+#include "Projectile.h"
 #include "IPlayerInput.h"
 #include "Player.h"
 #include "NanoSuit.h"
@@ -56,6 +58,7 @@ namespace
 	ICVar* s_pParent = 0;        // the host's process: the companion ends with it
 	ICVar* s_pName = 0;          // the companion's player name
 	ICVar* s_pFrameLog = 0;      // testing: this game's frames a second in the log
+	ICVar* s_pNoCover = 0;       // testing: the companion asks for no cover
 
 	const char* const COMPANION_SETTINGS =
 		// a light game: small, silent, simple; it needs no more to play
@@ -67,6 +70,8 @@ namespace
 		" +cl_voice_recording 0 +net_enable_voice_chat 0";
 
 	float Now() { return gEnv->pTimer->GetAsyncCurTime(); }
+	// (Now() goes back by the length of a long frame, a level load's: this one does not)
+	float RealNow() { return gEnv->pTimer->GetAsyncTime().GetSeconds(); }
 
 	CPlayer* LocalPlayer()
 	{
@@ -79,10 +84,31 @@ namespace
 		return id ? g_pGame->GetIGameFramework()->GetIActorSystem()->GetActor(id) : 0;
 	}
 
+	// testing: env COOP_TEST_OLD_NAMES=1 = the first actor of a name, dead or
+	// alive, and no enemy by its shots alone (as before 2026-11-03)
+	bool OldNames()
+	{
+		static const bool s_old = getenv("COOP_TEST_OLD_NAMES") != 0;
+		return s_old;
+	}
+
 	IActor* ActorByName(const char* name)
 	{
 		IEntity* pEntity = name && name[0] ? gEnv->pEntitySystem->FindEntityByName(name) : 0;
-		return pEntity ? ActorOf(pEntity->GetId()) : 0;
+		IActor* pActor = pEntity ? ActorOf(pEntity->GetId()) : 0;
+		// (a respawn takes a dead one's name: the living one of that name - the
+		// host's cover search hid the companion from a body)
+		if (pActor && pActor->GetHealth() <= 0 && !pActor->IsPlayer() && !OldNames())
+		{
+			IEntityItPtr pIt = gEnv->pEntitySystem->GetEntityIterator();
+			pIt->MoveFirst();
+			while (IEntity* pOther = pIt->Next())
+				if (!strcmp(pOther->GetName(), name))
+					if (IActor* pAlive = ActorOf(pOther->GetId()))
+						if (pAlive->GetHealth() > 0)
+							return pAlive;
+		}
+		return pActor;
 	}
 
 	const char* NameOf(EntityId id)
@@ -242,7 +268,16 @@ namespace
 	// what one also sees (and shoots) through: wire mesh fences, barbed
 	// wire, grates, glass. Everything else is in the way: planks, sheet
 	// metal, walls, rocks (the bullets go through some; eyes and feet do not)
-	enum EThrough { eT_Walk = 1, eT_See = 2 };
+	// What a round flies through (eT_Shoot) is what the bullet itself does:
+	// a surface whose pierceability is over the round's 7 (CBullet stops at 7
+	// or less). The warehouses' railings are a ray proxy of
+	// mat_metal_RayProxy, 11: to its eyes and its cover a wall, to the rounds
+	// nothing. Behind one it sat "hidden" 11 s, shot 25 times through it, its
+	// own shots held "something in the way" 83 frames - the user's game of
+	// 2026-10-26. eT_Fire: an eye's or a round's line goes through
+	enum EThrough { eT_Walk = 1, eT_See = 2, eT_Shoot = 4 };
+	const int eT_Fire = eT_See | eT_Shoot;
+	const int SHOT_PIERCE = 7;    // a round's pierceability (Bullet.xml)
 	int Through(int surfaceIdx)
 	{
 		static signed char s_known[1024];
@@ -263,15 +298,151 @@ namespace
 			|| strstr(name, "twigs") || strstr(name, "bushes") || strstr(name, "water") || strstr(name, "raindrop"))
 			through = eT_Walk | eT_See;
 		else if (strstr(name, "chainlink") || strstr(name, "barbwire") || strstr(name, "grate")
-			|| (strstr(name, "glass") && !strstr(name, "bulletproof")))
+			|| (strstr(name, "glass") && !strstr(name, "bulletproof"))
+			// (railings' ray proxies, pierceable bars, ladders, invisible walls)
+			|| strstr(name, "RayProxy") || strstr(name, "pierceable") || strstr(name, "ladder") || strstr(name, "nodraw"))
 			through = eT_See;
+		// (and glass that breaks: thick glass is 7, the first round breaks it)
+		if ((pType && pType->GetPhyscalParams().pierceability > SHOT_PIERCE)
+			|| (strstr(name, "glass") && !strstr(name, "bulletproof") && !strstr(name, "unbreakable")))
+			through |= eT_Shoot;
 		if (surfaceIdx >= 0 && surfaceIdx < 1024)
 			s_known[surfaceIdx] = (signed char)through;
 		return through;
 	}
 
+	// a surface's name (the traces)
+	const char* SurfaceName(int surfaceIdx)
+	{
+		IMaterialManager* pMaterials = gEnv->p3DEngine ? gEnv->p3DEngine->GetMaterialManager() : 0;
+		ISurfaceTypeManager* pTypes = pMaterials ? pMaterials->GetSurfaceTypeManager() : 0;
+		ISurfaceType* pType = pTypes ? pTypes->GetSurfaceType(surfaceIdx) : 0;
+		return pType ? pType->GetName() : "?";
+	}
+
 	// what it holds in the left hand (no wall to its eyes: the review)
 	IPhysicalEntity* s_heldPhys = 0;
+
+	// hits in its cover by one its rays say does not see it there (OnDamaged):
+	// what hides it stops nothing of his (Survive leaves it)
+	int s_shotThrough = 0;
+	float s_shotThroughAt = -100.0f;
+
+	// covers it gave up (no cover from their rounds, no way there): not
+	// offered again for a minute (AskCover names them, the host's FindCover
+	// leaves them out). At the gate it was given the middle of the LTV it
+	// had just left, again and again (the user's game of 2026-10-26)
+	struct SBadCover { Vec3 at; float when; bool shot; };
+	std::vector<SBadCover> s_badCovers;
+
+	// when it last stood by the leader's vehicle waiting to be seated (armor,
+	// no climbing onto the car: SuitStep, Think)
+	float s_boardingAt = -100.0f;
+
+	// a LAW shot or a C4 charge under way (HeavyStep): the LAW, the C4 or the
+	// detonator stays in its hands meanwhile (ChooseWeapon, Loot leave it),
+	// armor on (SuitStep)
+	struct SHeavy
+	{
+		int phase;              // 0 none; the LAW: 1 going for a shot, 2 taking it out, 3 aiming, 4 guiding the rocket, 5 what it did;
+		                        // C4: 11 to the vehicle, 12 taking it out, 13 planting, 14 away from it, 15 the detonator, 16 what it did
+		float phaseAt, nextAt, scanAt, steadySince, checkAt, clearAt, waitSince, selectAt, pressedAt, flight, firedAt;
+		int steppedFrame;       // the think it was last stepped in (Think: one it was not, the job is over)
+		bool told;              // the job was ordered (the order itself is done with once it began)
+		int jobKind;            // the order's kind for the job: 0 either, 1 the LAW only, 2 C4 only
+		int placeTries;         // places it went to for a shot this job (ShotPlace)
+		EntityId target;
+		int aimIndex;           // which of VehicleAims the rocket goes to
+		Vec3 aim, impact;       // where it aims, where the rocket would hit
+		Vec3 spot;              // C4: the side of the vehicle it plants on; then where it goes away to
+		int fired, misses, tries, planted;
+		EntityId plantedOn;     // a charge of its on that vehicle, since (set off later if it had to do something else)
+		float plantedAt;
+		EntityId fetch;         // the LAW or C4 it went to pick up for a target
+		string objective;       // the objective the job is for ("" none)
+		bool ordered;           // told to (the AI agent): kind 0 either, 1 the LAW, 2 C4, 3 set off its charge; "" the best target
+		int orderKind;
+		string orderTarget;
+		float orderAt;
+		SHeavy(): phase(0), phaseAt(0), nextAt(0), scanAt(0), steadySince(-1), checkAt(0), clearAt(0), waitSince(-1), selectAt(0),
+			pressedAt(-1), flight(0), firedAt(-100), steppedFrame(0), told(false), jobKind(0), placeTries(0), target(0), aimIndex(0), aim(ZERO), impact(ZERO), spot(ZERO), fired(0), misses(0), tries(0),
+			planted(0), plantedOn(0), plantedAt(-100), fetch(0), ordered(false), orderKind(0), orderAt(0) {}
+	} s_heavy;
+	std::map<EntityId, float> s_heavyNoLine;    // vehicles it found no shot at nor way to: left alone till then
+	EntityId s_chase = 0;                       // the enemy an objective wants dead it goes after (Think)
+	float s_fetchPauseUntil = 0.0f;             // no LAW or C4 fetched till then (one was left for a fight)
+	struct SBadPlace { EntityId target; Vec3 at; float when; };
+	std::vector<SBadPlace> s_badPlaces;         // places it walked to and had no shot at that vehicle from (a minute)
+	std::set<EntityId> s_playerVehicles;        // vehicles a player sat in (ScanObjectives): no objective's target
+
+	// vehicles the host's game says are destroyed (OnPath op 3): a client
+	// learns of a vehicle's destruction late or not at all - the AA gun it
+	// destroyed stayed "0% damaged" in its game, the objective done on the
+	// host's. (Not from a vehicle's explosion here: a tank's fuel tank blows
+	// up with the tank's id and the tank stands)
+	std::map<EntityId, float> s_blownUp;
+	bool Wrecked(IVehicle* pVehicle)
+	{
+		return pVehicle->IsDestroyed() || s_blownUp.find(pVehicle->GetEntityId()) != s_blownUp.end();
+	}
+
+	// vehicles' damage as the host's game has it (OnPath op 5): a client never
+	// learns of it - the companion's game had the jeep it hid by at 0.00 while
+	// the host's had it at 0.03-0.99; its checks for a vehicle shot to pieces
+	// next to it (no cover there, no shot past it, no revive by it while
+	// they shoot) never fired. Its own game's figure for one the host never
+	// told of (the host's own game: its own)
+	std::map<EntityId, float> s_hostDamage;
+
+	// how near a vehicle is to blowing up: its hull's damage (it blows at 1),
+	// else its major parts'. The whole's figure stays low - wheels and lights
+	// count in it: an LTV blew up at 0.44 with its hull at 1.00 (a test of
+	// 2026-10-26)
+	float Wear(IVehicle* pVehicle)
+	{
+		for (int i = 0; i < pVehicle->GetComponentCount(); ++i)
+			if (IVehicleComponent* pPart = pVehicle->GetComponent(i))
+				if (!stricmp(pPart->GetComponentName(), "hull"))
+					return pPart->GetDamageRatio();
+		return pVehicle->GetDamageRatio(true);
+	}
+
+	// an entity the host's game names by its id there: the same id here for
+	// the level's own entities, by the name else (one spawned while playing,
+	// one a load put under another id)
+	EntityId MirrorId(EntityId hostId, const char* name)
+	{
+		IEntity* pEntity = gEnv->pEntitySystem->GetEntity(hostId);
+		if (!pEntity || (name && *name && strcmp(pEntity->GetName(), name)))
+			pEntity = name && *name ? gEnv->pEntitySystem->FindEntityByName(name) : 0;
+		return pEntity ? pEntity->GetId() : 0;
+	}
+
+	// asks the host's game for all the vehicles' damage (its game forgot it:
+	// joined, a load)
+	void AskVehicleDamage()
+	{
+		if (CGameRules* pRules = g_pGame->GetGameRules())
+			pRules->CoopSendSyncToServer(15, 8, 0, "", "", 0, 0.0f);
+	}
+
+	float DamageOf(IVehicle* pVehicle)
+	{
+		std::map<EntityId, float>::const_iterator it = s_hostDamage.find(pVehicle->GetEntityId());
+		return it != s_hostDamage.end() ? it->second : Wear(pVehicle);
+	}
+
+	// what the active objectives want destroyed or killed (ScanObjectives)
+	struct SObjTarget { EntityId id; string objective; bool vehicle; };
+	std::vector<SObjTarget> s_objTargets;
+
+	const SObjTarget* ObjectiveTarget(EntityId id)
+	{
+		for (size_t i = 0; i < s_objTargets.size(); ++i)
+			if (s_objTargets[i].id == id)
+				return &s_objTargets[i];
+		return 0;
+	}
 
 	// what is in this player's left hand now: part of itself for the walking
 	// checks (a 100 kg bin in its hands is in front of it)
@@ -293,17 +464,35 @@ namespace
 			hits[i].pCollider = 0;
 		}
 		gEnv->pPhysicalWorld->RayWorldIntersection(from, dir, objects, rwi_pierceability0 | rwi_colltype_any, hits, 12, pSkip, nSkip);
+		// (the ground itself is never seen through, whatever grows on it:
+		// Harbor's terrain layers are grass, leaves and vegetation - the
+		// hill between it and three soldiers 110-145 m off was see-through,
+		// it fired the car's gun into the hill for a minute, the user's game
+		// of 2026-10-25)
+		// (nor by a round: the terrain's layers are 14, over a round's 7)
+		// (a body is no surface a round goes through: flesh and feet are 10 -
+		// a line of fire through its target was a line at nothing)
 		bool found = false;
 		for (int i = 0; i < 12; ++i)
-			if (hits[i].dist >= 0.0f && hits[i].pCollider && hits[i].pCollider != s_heldPhys && !(Through(hits[i].surface_idx) & mode) && (!found || hits[i].dist < block.dist))
+		{
+			if (hits[i].dist < 0.0f || !hits[i].pCollider || hits[i].pCollider == s_heldPhys)
+				continue;
+			const bool ground = hits[i].bTerrain != 0 && (mode & (eT_See | eT_Shoot));
+			int through = ground ? 0 : Through(hits[i].surface_idx);
+			if ((through & eT_Shoot) && (hits[i].pCollider->GetType() == PE_LIVING || hits[i].pCollider->GetType() == PE_ARTICULATED))
+				through &= ~eT_Shoot;
+			if (through & mode)
+				continue;
+			if (!found || hits[i].dist < block.dist)
 			{
 				block = hits[i];
 				found = true;
 			}
+		}
 		return found;
 	}
 
-	bool ShotPoint(IActor* pFrom, const Vec3& eye, IActor* pTarget, Vec3& out, const Vec3* pMuzzle = 0);
+	bool ShotPoint(IActor* pFrom, const Vec3& eye, IActor* pTarget, Vec3& out, const Vec3* pMuzzle = 0, int mode = eT_See);
 
 	// a ray's hit is on this entity: its own physics, or another physical
 	// entity of it (a soldier's skeleton, what bullets and rays meet, is not
@@ -314,8 +503,9 @@ namespace
 		return hit.pCollider && pEntity && (hit.pCollider == pEntity->GetPhysics() || gEnv->pEntitySystem->GetEntityFromPhysics(hit.pCollider) == pEntity);
 	}
 
-	// nothing in the way between the eye and the target
-	bool Visible(IActor* pFrom, const Vec3& eye, IEntity* pTarget, const Vec3& to)
+	// nothing in the way between the eye and the target (mode: what the line
+	// goes through; eT_Fire for a round's line too)
+	bool Visible(IActor* pFrom, const Vec3& eye, IEntity* pTarget, const Vec3& to, int mode = eT_See)
 	{
 		IPhysicalEntity* skip[2];
 		int n = 0;
@@ -327,7 +517,7 @@ namespace
 		// leaves and grass do not hide anyone; a wall, a fence, a plank does
 		ray_hit hit;
 		const Vec3 dir = to - eye;
-		if (!FirstBlock(eye, dir, ent_all, skip, n, hit))
+		if (!FirstBlock(eye, dir, ent_all, skip, n, hit, mode))
 			return true;
 		IPhysicalEntity* pTargetPhys = pTarget->GetPhysics();
 		if (HitIs(hit, pTarget))
@@ -346,7 +536,7 @@ namespace
 				if (hit.pCollider && hit.pCollider == pGun->GetPhysics())
 				{
 					Vec3 reach;
-					return ShotPoint(pFrom, eye, pActor, reach);
+					return ShotPoint(pFrom, eye, pActor, reach, 0, mode);
 				}
 		}
 		return hit.dist > dir.GetLength() - 0.5f;
@@ -356,7 +546,7 @@ namespace
 	// shield or body): his head, neck, shoulders, chest, in that order. A
 	// gunner behind a mounted gun: the ray to his head met the gun's body,
 	// no shot came, he shot it down (the user's game of 2026-10-18)
-	bool ShotPoint(IActor* pFrom, const Vec3& eye, IActor* pTarget, Vec3& out, const Vec3* pMuzzle)
+	bool ShotPoint(IActor* pFrom, const Vec3& eye, IActor* pTarget, Vec3& out, const Vec3* pMuzzle, int mode)
 	{
 		IEntity* pEntity = pTarget->GetEntity();
 		IPhysicalEntity* pTargetPhys = pEntity->GetPhysics();
@@ -380,12 +570,12 @@ namespace
 				continue;
 			const Vec3 at = slot * pPose->GetAbsJointByID(id).t;
 			ray_hit hit;
-			if (!FirstBlock(eye, (at - eye) * 1.05f, ent_all, skip, n, hit) || !HitIs(hit, pEntity))
+			if (!FirstBlock(eye, (at - eye) * 1.05f, ent_all, skip, n, hit, mode) || !HitIs(hit, pEntity))
 				continue;
 			// (and from where the bullet leaves: the gun a little lower than
 			// the eyes saw his head over the mounted gun's body, its line ran
 			// into the body)
-			if (pMuzzle && (!FirstBlock(*pMuzzle, (at - *pMuzzle) * 1.05f, ent_all, skip, n, hit) || !HitIs(hit, pEntity)))
+			if (pMuzzle && (!FirstBlock(*pMuzzle, (at - *pMuzzle) * 1.05f, ent_all, skip, n, hit, eT_Shoot) || !HitIs(hit, pEntity)))
 				continue;
 			out = at;
 			return true;
@@ -491,6 +681,10 @@ namespace
 		int stuck;
 		Vec3 slideDir;
 		float slideUntil;
+		bool slidePressed;                 // a step aside from a place it presses on at: over any plan
+		Vec3 stageAt;                      // where it stood at the last look at what is in the way
+		int pressTries;                    // jumps and steps aside from where it presses on
+		float pressLeft;                   // the way left at the last of them: back to there is no gain
 		std::vector<Vec3> local;           // a way round close by, found on its own
 		Vec3 localFor;                     // to where
 		float localAt;
@@ -518,6 +712,7 @@ namespace
 		int lootUses;            // use pressed at the one it goes for
 		float lootNear;          // the closest its eyes came to it
 		std::map<EntityId, float> lootFailed;   // given up on, and when (tried again a minute later)
+		std::map<EntityId, float> lootSeen;     // lying with no owner since then (LootSettled)
 		// a way around what is in the way (from the host's game: its AI
 		// navigation), and where to
 		std::vector<Vec3> path;
@@ -537,6 +732,11 @@ namespace
 		Vec3 climbDir, climbStart;
 		int climbJumps, climbPhase;
 		bool climbStrength, climbWasAir, climbPressed;
+		int climbMode;          // 0 a bank, a ledge (a run at it); 1 up to the leader on what he stands on (straight up, on over the edge at the top)
+		bool climbOver;         // over a fence, a closed gate: down on the far side is the point, not up
+		float climbOverDist;    // along climbDir from the start: past it
+		float noWayAt;          // its own squares last found no way then
+		float fenceLookAt;      // next look for a fence to jump over
 		Vec3 climbPlace;        // where climbs failed lately, and how often
 		float climbPlaceAt;
 		int climbFails;
@@ -611,30 +811,37 @@ namespace
 		float coverReachedAt;   // in the cover since (-1: not there)
 		float freshAt;          // its fight state renewed then (down, up, put elsewhere)
 		float proneUntil;       // lying down till then
+		float popUpUntil;       // up in its cover shooting back at one who hits it there, till then
+		float upUntil;          // no cover: up shooting back (crouched or standing) till then
+		bool upCrouched;
 		Vec3 cloakGoal;         // moving cloaked to there (zero: the cover not known yet)
 		float cloakSince;       // cloakEscape set then
 		float cloakSeconds, proneSeconds;   // this minute (for the log)
 		int cloaks;             // cloaked moves begun this minute
 		bool cloakForRevive;    // the cloaked move goes to a downed teammate
 		float coverBest, coverBestAt;   // the nearest it came to its cover, when
+		float coverTrackAt;     // the way to its cover looked at last then (a while not: the count starts again)
+		float moveLeft;         // MoveTo's way left (its own squares' way round and on), to where, when
+		Vec3 moveLeftFor;
+		float moveLeftAt;
 		float uncloakAt;        // out of the cloak then (no shot for a moment: the server may still have it cloaked)
 		float tetherRadiusFor;  // the tether round the downed teammate it goes to (set once for him)
 		float cloakBest, cloakBestAt;   // the nearest it came to the cloaked move's goal, when
 		std::map<EntityId, float> downAt;   // a teammate seen go down then
 		SBrain(): order(eO_Free), spot(ZERO), haveSpot(false), fireAtWill(true), enemy(0), burstUntil(0), pauseUntil(0), reloadAt(0),
 			switchAt(0), attackHeld(false), progGoal(ZERO), progBest(1e9f), progAt(0), progSeen(-100), progPath(-100), stuck(0),
-			slideDir(ZERO), slideUntil(0), localFor(ZERO), localAt(-100), localStage(0), localPlans(0), nextCheckFor(ZERO), toCheckFor(ZERO),
+			slideDir(ZERO), slideUntil(0), slidePressed(false), stageAt(ZERO), pressTries(0), pressLeft(1e9f), localFor(ZERO), localAt(-100), localStage(0), localPlans(0), nextCheckFor(ZERO), toCheckFor(ZERO),
 			nextCheckAt(0), toCheckAt(0), nextClear(true), toClear(true), wayCheckAt(0), wayCheckPath(-100), farSince(-1), askAt(0), reportAt(0), useHeld(false), useFor(0), useSince(0), lastHealth(-1), wasDown(false), named(false),
 			weaponAt(0), loot(0), lootSince(0), useAt(0), useBlocked(0), pathGoal(ZERO), pathAt(-100), pathAskAt(0), pathNoneAt(-100), pathNoneGoal(ZERO),
-			localFound(false), doorMode(false), doorFor(ZERO), arriveBlockedSince(-1), unreachSince(-1), unreachBest(0), unreachCheckAt(0), jumpAt(-100), climbUntil(0), climbSince(0), climbFromZ(0), climbRise(0), climbPhaseAt(0), climbSeenAt(0), climbLookAt(0), climbGroundAt(-1), climbDir(ZERO), climbStart(ZERO), climbJumps(0),
-			climbPhase(0), climbStrength(false), climbWasAir(false), climbPressed(false), climbPlace(ZERO), climbPlaceAt(-100), climbFails(0), waitWayUntil(0), reviveSince(-1), reachFailSince(-1), bodyToldFor(0),
+			localFound(false), doorMode(false), doorFor(ZERO), fenceLookAt(0), arriveBlockedSince(-1), unreachSince(-1), unreachBest(0), unreachCheckAt(0), jumpAt(-100), climbUntil(0), climbSince(0), climbFromZ(0), climbRise(0), climbPhaseAt(0), climbSeenAt(0), climbLookAt(0), climbGroundAt(-1), climbDir(ZERO), climbStart(ZERO), climbJumps(0),
+			climbPhase(0), climbStrength(false), climbWasAir(false), climbPressed(false), climbMode(0), climbOver(false), climbOverDist(0), noWayAt(-100), climbPlace(ZERO), climbPlaceAt(-100), climbFails(0), waitWayUntil(0), reviveSince(-1), reachFailSince(-1), bodyToldFor(0),
 			dodgeUntil(0), dodgeSide(1), retreating(false), hitAt(-100), lastFought(0), bursts(0), heldFire(0), stuckTimes(0), unseen(0), turning(0), statsAt(0), dropAt(0), downedFor(0), downedSince(0), enemySeenAt(-100),
 			cover(ZERO), haveCover(false), coverAskAt(0), retreatSince(-100), recoveredAt(-100), spreadHeldAt(-100), smallFarAt(-100),
 			coverAt(-100), peekUntil(0), peekUp(true), coverPeek(0), peekSince(0), peekSeenAt(-100), peekSide(1), openSince(-1), peeks(0), leanPeeks(0), hitsConfirmed(0), leanHoldUntil(0), leanHoldSide(0),
 			peekHits(0), hiddenReloads(0), zoomAt(0), zoomWant(false), cloakEscape(false), strengthJumpAt(-1), strengthJumpDir(ZERO), sjPlace(ZERO), sjPlaceAt(-100), sjTries(0), heavyHitAt(-100), retreatNowAt(-100), ownNoneFor(ZERO), ownNoneAt(-100), longWayFor(ZERO), longWayAt(-100), circleAt(ZERO), circleSince(-1), circleLast(-100), circleBest(0), meleeAt(0), meleeWantUntil(0),
 			suitSwitches(0), suitHoldUntil(0), coverOpenAsk(false), pathAskGoal(ZERO), waitedFor(ZERO), waitedAt(-100), fineGridAt(-100), fightOpen(0), fightHidden(0), fightPeek(0), fightBack(0),
-			retreatFrom(ZERO), coverProne(false), coverReachedAt(-1), freshAt(-100), proneUntil(0), cloakGoal(ZERO), cloakSince(-100),
-			cloakSeconds(0), proneSeconds(0), cloaks(0), cloakForRevive(false), coverBest(1e9f), coverBestAt(-100), uncloakAt(-100), tetherRadiusFor(12), cloakBest(1e9f), cloakBestAt(-100) {}
+			retreatFrom(ZERO), coverProne(false), coverReachedAt(-1), freshAt(-100), proneUntil(0), popUpUntil(-100), upUntil(-100), upCrouched(true), cloakGoal(ZERO), cloakSince(-100),
+			cloakSeconds(0), proneSeconds(0), cloaks(0), cloakForRevive(false), coverBest(1e9f), coverBestAt(-100), coverTrackAt(-100), moveLeft(0), moveLeftFor(ZERO), moveLeftAt(-100), uncloakAt(-100), tetherRadiusFor(12), cloakBest(1e9f), cloakBestAt(-100) {}
 	} s_bot;
 
 	// where the downed teammates lie in the host's game, and when it said so
@@ -651,9 +858,10 @@ namespace
 	struct SThreat
 	{
 		float first, last;
+		float gunAt;            // the last round of a gun of his
 		int hits;
 		Vec3 pos;
-		SThreat(): first(0), last(-100), hits(0), pos(ZERO) {}
+		SThreat(): first(0), last(-100), gunAt(-100), hits(0), pos(ZERO) {}
 	};
 	std::map<EntityId, SThreat> s_threats;
 	std::vector<float> s_hitTimes;          // when it was hit lately
@@ -692,11 +900,29 @@ namespace
 		s_bot.recoveredAt = -100.0f;
 		s_bot.hitAt = -100.0f;
 		s_bot.proneUntil = 0.0f;
+		s_bot.popUpUntil = -100.0f;
+		s_bot.upUntil = -100.0f;
 		s_bot.enemy = 0;
 		s_bot.cloakForRevive = false;
 		s_bot.freshAt = Now();
+		// (a LAW shot or a C4 charge under way too; a charge planted stays
+		// remembered, set off when it is far enough)
+		if (s_heavy.phase)
+		{
+			if ((s_heavy.phase == 12 || s_heavy.phase == 13) && s_heavy.pressedAt >= 0.0f)
+			{
+				s_heavy.plantedOn = s_heavy.target;
+				s_heavy.plantedAt = Now();
+			}
+			s_heavyNoLine[s_heavy.target] = Now() + 30.0f;
+			s_heavy.phase = 0;
+			s_heavy.nextAt = Now() + 3.0f;
+			s_heavy.told = false;
+		}
 		s_threats.clear();
 		s_hitTimes.clear();
+		s_shotThrough = 0;
+		s_badCovers.clear();
 		if (had)
 			CryLogAlways("[CoopAgent] the fight so far is over (%s): no cover, fall back or shooters kept", why);
 	}
@@ -715,11 +941,21 @@ namespace
 		return best;
 	}
 
+	// testing: COOP_TEST_OLD_MOVE=1 in the environment - the companion's ways,
+	// its run and its view as before 2026-11-02 (the host's navigation up any
+	// slope, no walk along the leader's trail, sideways on its walks)
+	bool OldMove()
+	{
+		static const bool s_old = getenv("COOP_TEST_OLD_MOVE") != 0;
+		return s_old;
+	}
+
 	// what SteerInput hands the player input
 	struct SControl
 	{
 		Vec3 moveDir;           // world, horizontal (zero: stand)
 		bool look;              // turn to yaw/pitch
+		bool lookAim;           // the look is FightStep's aim at its enemy
 		float yaw, pitch;
 		float turnRate;         // radians a second
 		bool sprint;
@@ -727,8 +963,44 @@ namespace
 		bool crouch;
 		int lean;               // -1 left, 1 right (out round a corner of its cover)
 		bool prone;             // lying down (crouch wins over it)
-		SControl(): moveDir(ZERO), look(false), yaw(0), pitch(0), turnRate(6.0f), sprint(false), jump(false), crouch(false), lean(0), prone(false) {}
+		int ladder;             // on a ladder: 1 up, -1 down, 0 holds still
+		SControl(): moveDir(ZERO), look(false), lookAim(false), yaw(0), pitch(0), turnRate(6.0f), sprint(false), jump(false), crouch(false), lean(0), prone(false), ladder(0) {}
 	} s_ctl;
+
+	// its walk: its view, its run, the leader's trail
+	struct SWalk
+	{
+		float aimSeenAt;            // FightStep's enemy last seen in its sights' line
+		bool running;               // the sprint key held (on at 12 m of way left, off under 6)
+		Vec3 anchor, anchorFor;     // within 4 m of anchor since anchorSince, going to anchorFor
+		float anchorSince, anchorSeen;
+		std::vector<Vec3> trail;    // where the leader walked (its own game's copy of him), a point a metre
+		EntityId trailOf;
+		Vec3 trailGoal;             // a way along the trail taken for that goal, till trailUntil
+		float trailUntil;
+		float trailPathAt;          // the way it is (s_bot.pathAt): another way since ends it
+		Vec3 trailFailFor;          // pinned on the trail to there: not again for a minute
+		float trailFailAt;
+		Vec3 bestFor;               // the least straight distance to bestFor so far, since bestAt
+		float best, bestAt;
+		int frame;                  // Think's
+		int moveFrame;              // MoveTo walked it this think
+		float moveBeyond;           // its way left past where it stops
+		int facedFrame;             // FaceStep turned it to its way this think
+		bool snapOk;                // no door, no corner of its own way close by: running straight ahead is fine
+		Vec3 runFor;
+		string reviveFor;           // the downed teammate it walks to: the least distance so far, since when
+		float reviveBest, reviveBestAt, reviveSeen;
+		SWalk(): aimSeenAt(-100.0f), running(false), anchor(ZERO), anchorFor(ZERO), anchorSince(0.0f), anchorSeen(-100.0f), trailOf(0), trailGoal(ZERO), trailUntil(-100.0f),
+			trailPathAt(-200.0f), trailFailFor(ZERO), trailFailAt(-100.0f), bestFor(ZERO), best(1e9f), bestAt(0.0f), frame(0), moveFrame(-1), moveBeyond(0.0f), facedFrame(-1),
+			snapOk(false), runFor(ZERO), reviveBest(1e9f), reviveBestAt(0.0f), reviveSeen(-100.0f) {}
+	} s_walk;
+
+	// on its way along the leader's trail to there
+	bool OnTrail(const Vec3& to)
+	{
+		return !OldMove() && Now() < s_walk.trailUntil && Dist2D(s_walk.trailGoal, to) < 6.0f && s_bot.pathAt == s_walk.trailPathAt && !s_bot.path.empty();
+	}
 
 	void Press(CPlayer* pPlayer, const ActionId& action, bool press)
 	{
@@ -843,8 +1115,17 @@ namespace
 	{
 		bool hostile = false;
 		int alert = 0;
-		return !pActor->IsPlayer() && pActor->GetHealth() > 0 && !pActor->GetEntity()->IsHidden()
-			&& CoopAI::GetMirroredAI(pActor->GetEntityId(), hostile, alert) && hostile;
+		if (pActor->IsPlayer() || pActor->GetHealth() <= 0 || pActor->GetEntity()->IsHidden())
+			return false;
+		if (CoopAI::GetMirroredAI(pActor->GetEntityId(), hostile, alert))
+			return hostile;
+		// (no state here for him: one who shot it with a gun lately is an enemy -
+		// the camp's reinforcements of the user's game of 2026-11-03 hit it 121
+		// times, it shot none of them)
+		if (OldNames())
+			return false;
+		std::map<EntityId, SThreat>::const_iterator t = s_threats.find(pActor->GetEntityId());
+		return t != s_threats.end() && Now() - t->second.gunAt < 30.0f;
 	}
 
 	// the enemy to fight: the ordered one, or the nearest one in sight
@@ -946,7 +1227,9 @@ namespace
 			// beyond the 80 m it looks on foot)
 			std::map<EntityId, SThreat>::const_iterator threat = s_threats.find(pActor->GetEntityId());
 			const bool shotMe = threat != s_threats.end() && Now() - threat->second.last < 4.0f;
-			if (d > (shotMe ? max(range, shooterRange) : range))
+			// (one an objective wants dead: first, and up to 150 m)
+			const bool objective = ObjectiveTarget(pActor->GetEntityId()) != 0;
+			if (d > (shotMe || objective ? max(range, shooterRange) : range))
 				continue;
 			if (!Visible(pMe, eye, pActor->GetEntity(), aim) && !SeenFromPeek(pMe, eye, pActor, aim))
 			{
@@ -978,7 +1261,8 @@ namespace
 			// the others on foot it can hit; one it hit lately first: 4 m nearer
 			// as it were a hit, up to 16, the hits on one, not spread over all)
 			const float hurt = (float)min(MyHitsOn(pActor->GetEntityId(), 15.0f), 4);
-			const float score = d - (pActor->GetEntityId() == s_bot.enemy ? 8.0f : 0.0f) - (shotMe ? 25.0f : 0.0f) + (pActor->GetLinkedVehicle() ? 20.0f : 0.0f) - hurt * 4.0f;
+			const float score = d - (pActor->GetEntityId() == s_bot.enemy ? 8.0f : 0.0f) - (shotMe ? 25.0f : 0.0f) + (pActor->GetLinkedVehicle() ? 20.0f : 0.0f) - hurt * 4.0f
+				- (objective ? 40.0f : 0.0f);
 			if (score < bestScore)
 			{
 				bestScore = score;
@@ -1105,7 +1389,7 @@ namespace
 		return true;
 	}
 
-	bool ClearWay(CPlayer* pMe, const Vec3& from, const Vec3& to, float radius = 0.3f)
+	bool ClearWay(CPlayer* pMe, const Vec3& from, const Vec3& to, float radius = 0.3f, bool heavyThings = true)
 	{
 		const Vec3 dir = to - from;
 		if (dir.x * dir.x + dir.y * dir.y < 0.04f)
@@ -1133,7 +1417,7 @@ namespace
 		}
 		Vec3 side(dir.y, -dir.x, 0);
 		side.NormalizeSafe(Vec3(1, 0, 0));
-		for (int i = 0; i < 6; ++i)
+		for (int i = 0; i < 6 && heavyThings; ++i)
 		{
 			const Vec3 at = from + Vec3(0, 0, i < 3 ? 0.65f : 1.25f) + side * (radius * (float)(i % 3 - 1));
 			ray_hit hit;
@@ -1195,15 +1479,17 @@ namespace
 	struct SGrid
 	{
 		float x0, y0, z;                   // the corner, the height it looks from
+		bool under;                        // the place is under the terrain (a tunnel, a pipe): the ground is the floor there
 		float cell;                        // the squares' size (0.5 m; 0.25 m to look again close by)
 		int n;                             // squares a side
 		std::vector<signed char> state;    // -1 not looked at yet, 0 the body does not fit, 1 it does
 		std::vector<float> ground;         // the ground's height
+		std::vector<float> slope;          // the ground's normal's z there (1 flat)
 		std::vector<unsigned char> cost;   // 1, more where a loose thing is pushed aside
 		std::vector<AABB> light;           // loose things pushed aside (walked round if it can)
 		std::vector<IPhysicalEntity*> skip;   // not in the way: itself, those loose things, bodies lying there
 		std::vector<unsigned char> why;    // why the body does not fit (EGridWhy)
-		SGrid(): x0(0), y0(0), z(0), cell(GRID_CELL), n(0) {}
+		SGrid(): x0(0), y0(0), z(0), under(false), cell(GRID_CELL), n(0) {}
 	} s_grid;
 	// why a square is not walked on (for the log: what keeps it in)
 	enum EGridWhy { eGW_None, eGW_NoGround, eGW_Knee, eGW_Waist, eGW_Chest, eGW_Step };
@@ -1220,9 +1506,20 @@ namespace
 	// takes (its own tolerance for a straight step: straightened ways had the
 	// diagonal's for every pair, 54 degrees, and a river bank it could not
 	// walk up was a way, 2026-10-23)
+	// (not up onto ground steeper than the body walks: 45 degrees and more it
+	// slides back. Under the rock below Tank's AA gun its own ways went up a
+	// face of 45-68 degrees in steps a square each could take; it pressed
+	// there a minute, the user's game of 2026-11-02. Down is walked)
+	const float GRID_SLOPE_COS = 0.70f;   // ~45.5 degrees, the body's slide
+	int s_gridSlopeRefused = 0;           // steps up a slope refused in this search
 	bool GridStepOk(int from, int to, bool diag)
 	{
 		const SGrid& g = s_grid;
+		if (!OldMove() && g.slope[to] < GRID_SLOPE_COS && g.ground[to] > g.ground[from] + 0.25f)
+		{
+			++s_gridSlopeRefused;
+			return false;
+		}
 		return fabsf(g.ground[to] - g.ground[from]) <= GridStep(diag);
 	}
 
@@ -1235,8 +1532,11 @@ namespace
 		g.x0 = center.x - g.n * cell * 0.5f;
 		g.y0 = center.y - g.n * cell * 0.5f;
 		g.z = center.z;
+		g.under = center.z < gEnv->p3DEngine->GetTerrainElevation(center.x, center.y) - 3.0f;
 		g.state.assign(g.n * g.n, -1);
 		g.ground.assign(g.n * g.n, center.z);
+		g.slope.assign(g.n * g.n, 1.0f);
+		s_gridSlopeRefused = 0;
 		g.cost.assign(g.n * g.n, 1);
 		g.why.assign(g.n * g.n, eGW_None);
 		g.light.clear();
@@ -1275,7 +1575,9 @@ namespace
 			return g.state[i] == 1;
 		g.state[i] = 0;
 		const float x = g.x0 + (cx + 0.5f) * g.cell, y = g.y0 + (cy + 0.5f) * g.cell;
-		const float top = std::max(g.z, gEnv->p3DEngine->GetTerrainElevation(x, y)) + 2.0f;
+		// (not from the terrain under it: in the rail tunnel of Onslaught all squares lay on
+		// the mountain 215 m above, a way "found" there led through the tank, 2026-10-31)
+		const float top = (g.under ? g.z : std::max(g.z, gEnv->p3DEngine->GetTerrainElevation(x, y))) + 2.0f;
 		IPhysicalEntity** pSkip = g.skip.empty() ? 0 : &g.skip[0];
 		const int nSkip = (int)g.skip.size();
 		ray_hit hit;
@@ -1286,6 +1588,7 @@ namespace
 			return false;
 		}
 		g.ground[i] = hit.pt.z;
+		g.slope[i] = hit.n.z;
 		for (int k = 0; k < 3; ++k)
 		{
 			primitives::sphere ball;
@@ -1523,6 +1826,16 @@ namespace
 	Vec3 s_tether(ZERO);
 	float s_tetherRadius = 0.0f;
 
+
+	void BadCover(const Vec3& at, bool shot = false)
+	{
+		const SBadCover b = { at, Now(), shot };
+		s_badCovers.push_back(b);
+		while (s_badCovers.size() > 4 || (!s_badCovers.empty() && Now() - s_badCovers.front().when > 60.0f))
+			s_badCovers.erase(s_badCovers.begin());
+	}
+
+
 	void RecentShooters(float within, std::vector<IActor*>& out);
 
 	// asks the host's game for cover from an enemy: a place close by out of
@@ -1531,8 +1844,24 @@ namespace
 	// takes its peek at the first one named)
 	void AskCover(IActor* pThreat, bool open = false, bool targetFirst = false)
 	{
-		if (Now() < s_bot.coverAskAt || !pThreat)
+		if (Now() < s_bot.coverAskAt || !pThreat || (s_pNoCover && s_pNoCover->GetIVal()))
 			return;
+		// (shot in two covers within 20 s: none for 8 s after the last - down
+		// where it is, shooting back; not from cover to cover along a railing
+		// in their fire, the review. Covers it found no way to say nothing of
+		// their rounds)
+		{
+			int recent = 0;
+			float last = -100.0f;
+			for (size_t i = 0; i < s_badCovers.size(); ++i)
+				if (s_badCovers[i].shot && Now() - s_badCovers[i].when < 20.0f)
+				{
+					++recent;
+					last = max(last, s_badCovers[i].when);
+				}
+			if (recent >= 2 && Now() - last < 8.0f)
+				return;
+		}
 		s_bot.coverAskAt = Now() + 4.0f;
 		s_bot.coverOpenAsk = open;
 		// "A,B|C,D": the cover must hide it from A and B - those who hit it
@@ -1560,6 +1889,9 @@ namespace
 		names += "|";
 		for (size_t i = 0; i < soft.size(); ++i)
 			names += (i ? "," : "") + string(soft[i]->GetEntity()->GetName());
+		for (size_t i = 0, n = 0; i < s_badCovers.size(); ++i)
+			if (Now() - s_badCovers[i].when < 60.0f)
+				names += string().Format("%s%.1f,%.1f,%.1f", n++ ? ";" : "!", s_badCovers[i].at.x, s_badCovers[i].at.y, s_badCovers[i].at.z);
 		if (s_tetherRadius > 0.0f)
 			names += string().Format("@%.1f,%.1f,%.1f,%.1f", s_tether.x, s_tether.y, s_tether.z, s_tetherRadius);
 		if (CGameRules* pRules = g_pGame->GetGameRules())
@@ -1579,6 +1911,74 @@ namespace
 		return left;
 	}
 
+	float WayLeft(const Vec3& pos, const Vec3& to);
+
+	// the way left to its cover: MoveTo's own (its squares' way round a car, a
+	// fence) when it went there a moment ago; a while not looked at: the count
+	// of no nearer starts again (it followed the host off a cover it had, and
+	// gave that cover up the moment it fought again, the review)
+	float CoverLeft(const Vec3& pos)
+	{
+		const float now = Now();
+		static bool s_fromMove = false;
+		const bool fromMove = now - s_bot.moveLeftAt < 0.5f && Dist2D(s_bot.moveLeftFor, s_bot.cover) < 0.5f;
+		float left = Dist2D(s_bot.cover, pos) <= 0.8f ? 0.0f : fromMove ? s_bot.moveLeft : WayLeft(pos, s_bot.cover);
+		// (and when the measure changes: from the straight line to MoveTo's way
+		// round the car)
+		if (now - s_bot.coverTrackAt > 0.5f || fromMove != s_fromMove)
+		{
+			s_bot.coverBest = left;
+			s_bot.coverBestAt = now;
+		}
+		s_bot.coverTrackAt = now;
+		s_fromMove = fromMove;
+		return left;
+	}
+
+	// a vehicle shot half to pieces (the host's figure) within 8 m of its
+	// cover: no cover there any more - the soldiers shoot it till it blows,
+	// as FindCover leaves such places out; the host's game said so only at
+	// the ask, it sat on by the jeep while they shot it (the review of
+	// 2026-10-26). Looked at twice a second
+	bool StandsStill(IVehicle* pVehicle);
+	bool Flies(IVehicle* pVehicle);
+
+	// a vehicle shot that far to pieces (the host's figure) within that much
+	// of there: one standing on the ground about as high (one driving past,
+	// a helicopter overhead is no bomb by its cover, the review)
+	bool WreckBy(IVehicle* pV, const Vec3& at, float radius, float wear)
+	{
+		const Vec3 there = pV->GetEntity()->GetWorldPos();
+		return !Wrecked(pV) && Dist2D(there, at) < radius && fabsf(there.z - at.z) < 4.0f && DamageOf(pV) > wear && StandsStill(pV) && !Flies(pV);
+	}
+
+	IVehicle* WreckNear(const Vec3& at, float radius, float wear)
+	{
+		IVehicleIteratorPtr pVs = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
+		while (IVehicle* pV = pVs->Next())
+			if (WreckBy(pV, at, radius, wear))
+				return pV;
+		return 0;
+	}
+
+	// (7.5 m: a little inside the host's 8 m, its cover comes rounded)
+	IVehicle* CoverByWreck()
+	{
+		static float s_at = -100.0f;
+		static Vec3 s_for(ZERO);
+		static EntityId s_found = 0;
+		if (Now() - s_at < 0.5f && s_for.GetDistance(s_bot.cover) < 0.3f)
+		{
+			IVehicle* pKept = s_found ? g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle(s_found) : 0;
+			return pKept && !Wrecked(pKept) ? pKept : 0;
+		}
+		s_at = Now();
+		s_for = s_bot.cover;
+		IVehicle* pFound = WreckNear(s_bot.cover, 7.5f, 0.5f);
+		s_found = pFound ? pFound->GetEntityId() : 0;
+		return pFound;
+	}
+
 	// the way left to the goal along the way it has (none: straight there)
 	float WayLeft(const Vec3& pos, const Vec3& to)
 	{
@@ -1595,11 +1995,16 @@ namespace
 	Vec3 Waypoint(CPlayer* pMe, const Vec3& pos, const Vec3& to, float dist, bool blocked)
 	{
 		std::vector<Vec3>& path = s_bot.path;
-		bool fresh = !path.empty() && Now() - s_bot.pathAt < 12.0f && Dist2D(s_bot.pathGoal, to) < 4.0f;
+		const bool trail = OnTrail(to);
+		bool fresh = !path.empty() && ((Now() - s_bot.pathAt < 12.0f && Dist2D(s_bot.pathGoal, to) < 4.0f) || trail);
 		// a way many times the straight line, close by: not followed (from
 		// behind a hut's wall the host's navigation sent it 800 m round for
 		// the 15 m to the door; it ran 60 m off before it turned back)
-		if (fresh && dist > 10.0f && dist < 40.0f)
+		// (also within 10 m: by the tank in the tunnel the navigation's one point was on
+		// the mountain, 186 m for 2 m straight; it went out to 10 m, was turned back
+		// there, and so round and round for a minute by the host it was to revive; a way
+		// by a door close by is far under this)
+		if (fresh && dist < 40.0f && !trail)
 		{
 			const float way = WayLeft(pos, to);
 			// (once for a goal: its own squares found none since, the long way
@@ -1659,8 +2064,10 @@ namespace
 		// from the point nearest to it, and on past every one reached. The
 		// goal itself (the way's last point) is not one of them: next to it
 		// on the wrong side of a wall, the way round would be thrown away
+		// (not along the leader's trail: it doubles back round a rock, a point
+		// behind the rock is the nearest)
 		size_t nearest = 0;
-		for (size_t i = 1; i + 1 < path.size(); ++i)
+		for (size_t i = 1; i + 1 < path.size() && !trail; ++i)
 			if (Dist2D(path[i], pos) < Dist2D(path[nearest], pos))
 				nearest = i;
 		path.erase(path.begin(), path.begin() + nearest);
@@ -1685,10 +2092,128 @@ namespace
 		}
 		if (path.empty() || (!blocked && dist < 6.0f))
 			return to;
-		// a fresh way now and then (it moves on, so does the one it goes to)
-		if (Now() - s_bot.pathAt > 4.0f)
+		// a fresh way now and then (it moves on, so does the one it goes to;
+		// not along the leader's trail)
+		if (Now() - s_bot.pathAt > 4.0f && !trail)
 			AskPath(to);
 		return path[0];
+	}
+
+	// a way to there along the leader's trail: from a point of it close by it
+	// walks to straight, along it to its point at the goal (the latest), the
+	// goal. Thinned to a point every 1.5 m (Waypoint walks the straight bits)
+	bool TrailWay(CPlayer* pMe, const Vec3& pos, const Vec3& goal, std::vector<Vec3>& out)
+	{
+		const std::vector<Vec3>& t = s_walk.trail;
+		out.clear();
+		if (t.size() < 3)
+			return false;
+		int i1 = -1;
+		for (int i = (int)t.size() - 1; i >= 0 && i1 < 0; --i)
+			if (Dist2D(t[i], goal) < 6.0f && fabsf(t[i].z - goal.z) < 3.0f)
+				i1 = i;
+		if (i1 < 0)
+			return false;
+		std::vector<float> along(t.size(), 0.0f);
+		for (size_t i = 1; i < t.size(); ++i)
+			along[i] = along[i - 1] + Dist2D(t[i - 1], t[i]);
+		std::vector<std::pair<float, int> > byPos;
+		for (int i = 0; i < (int)t.size(); ++i)
+		{
+			const float d = Dist2D(t[i], pos);
+			if (d < 25.0f && fabsf(t[i].z - pos.z) < 2.5f)
+				byPos.push_back(std::make_pair(d, i));
+		}
+		std::sort(byPos.begin(), byPos.end());
+		// (the walk along it shortest; a few straight walks looked at)
+		int i0 = -1, looked = 0;
+		float best = 1e9f;
+		for (size_t k = 0; k < byPos.size() && looked < 8; ++k)
+		{
+			const int i = byPos[k].second;
+			const float cost = byPos[k].first + fabsf(along[i1] - along[i]);
+			if (cost >= best)
+				continue;
+			++looked;
+			if (byPos[k].first > 1.0f && !ClearWay(pMe, pos, t[i]))
+				continue;
+			best = cost;
+			i0 = i;
+		}
+		if (i0 < 0 || i0 == i1)
+			return false;
+		const float straight = Dist2D(pos, goal);
+		if (best > std::max(3.0f * straight, straight + 60.0f))
+			return false;
+		const int step = i1 > i0 ? 1 : -1;
+		for (int i = i0; ; i += step)
+		{
+			if (out.empty() || Dist2D(out.back(), t[i]) >= 1.5f || i == i1)
+				out.push_back(t[i]);
+			if (i == i1)
+				break;
+		}
+		out.push_back(goal);
+		return true;
+	}
+
+	// pinned: within 4 m for long however its ways change (each new way, each
+	// plan of its own starts the count of "no nearer" again: under the rock
+	// below the host lying up there it stood 80 s and nothing that follows a
+	// stall ever came, the user's game of 2026-11-02). Along the leader's own
+	// trail then: he walked there, round the rock. Pinned on the trail: off it
+	void PinnedStep(CPlayer* pMe, const Vec3& pos, const Vec3& to, float dist, bool mayCatchUp, const char* toName)
+	{
+		if (OldMove())
+			return;
+		const float now = Now();
+		// (two ways to be pinned: within 4 m for a while, or going to and fro over
+		// more and no nearer to the goal - under the rock it paced 10 m along it)
+		if (Dist2D(s_walk.anchor, pos) > 4.0f || fabsf(s_walk.anchor.z - pos.z) > 2.5f || Dist2D(s_walk.anchorFor, to) > 15.0f || now - s_walk.anchorSeen > 1.5f)
+		{
+			s_walk.anchor = pos;
+			s_walk.anchorFor = to;
+			s_walk.anchorSince = now;
+		}
+		if (Dist2D(s_walk.bestFor, to) > 15.0f || now - s_walk.anchorSeen > 1.5f || dist < s_walk.best - 3.0f)
+		{
+			s_walk.bestFor = to;
+			s_walk.best = dist;
+			s_walk.bestAt = now;
+		}
+		s_walk.anchorSeen = now;
+		// (after the one it follows 12 s, not in a fight: its catch-ups come from
+		// 15-20 s on; to a downed teammate, to a place it goes 6 s)
+		const float pin = mayCatchUp ? 12.0f : 6.0f;
+		const bool inFight = now - s_bot.hitAt < 5.0f || (s_bot.enemy && now - s_bot.enemySeenAt < 3.0f);
+		const bool pinned = now - s_walk.anchorSince > pin || now - s_walk.bestAt > pin * 2.0f;
+		if (dist < 8.0f || !pinned || s_bot.climbUntil > 0.0f || (mayCatchUp && inFight))
+			return;
+		s_walk.anchorSince = now;
+		s_walk.bestAt = now;
+		const char* name = toName && *toName ? toName : "where it goes";
+		if (OnTrail(to))
+		{
+			s_walk.trailUntil = -100.0f;
+			s_walk.trailFailFor = to;
+			s_walk.trailFailAt = now;
+			Event("pinned %.0f s on the leader's trail to %s: off it", pin, name);
+			return;
+		}
+		if (Dist2D(s_walk.trailFailFor, to) < 6.0f && now - s_walk.trailFailAt < 60.0f)
+			return;
+		std::vector<Vec3> way;
+		if (!TrailWay(pMe, pos, to, way))
+			return;
+		s_bot.path = way;
+		s_bot.pathGoal = to;
+		s_bot.pathAt = now;
+		s_bot.local.clear();
+		s_bot.progAt = now;
+		s_walk.trailGoal = to;
+		s_walk.trailUntil = now + 90.0f;
+		s_walk.trailPathAt = s_bot.pathAt;
+		Event("pinned %.0f s, %.0f m from %s: along the leader's own trail (%d points, %.0f m)", pin, dist, name, (int)way.size(), WayLeftOf(pos, way));
 	}
 
 	// something low right ahead to jump onto or over (a crate, a low wall);
@@ -1700,10 +2225,16 @@ namespace
 		ray_hit hit;
 		if (!gEnv->pPhysicalWorld->RayWorldIntersection(pos + Vec3(0, 0, 0.5f), dir * 1.2f, ents, WALK_GEOM, &hit, 1, &pSkip, pSkip ? 1 : 0))
 			return false;
+		// (a vehicle is nothing low to jump onto: a car's hood, the side of
+		// the one it was to hide behind)
+		IEntity* pHit = hit.pCollider ? gEnv->pEntitySystem->GetEntityFromPhysics(hit.pCollider) : 0;
+		if (pHit && g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle(pHit->GetId()))
+			return false;
 		return !gEnv->pPhysicalWorld->RayWorldIntersection(pos + Vec3(0, 0, 1.3f), dir * 1.6f, ents, WALK_GEOM, &hit, 1, &pSkip, pSkip ? 1 : 0);
 	}
 
 	float LedgeAhead(CPlayer* pMe, const Vec3& pos, const Vec3& dir, bool* pTerrain = 0);
+	bool FenceAhead(CPlayer* pMe, const Vec3& pos, const Vec3& dir, float& height, float& thick, float& faceDist, Vec3& across, Vec3& face);
 
 	// room over its head for the body to rise so high (a bridge's deck over a
 	// river bank: a strength jump knocked its head on it)
@@ -1723,10 +2254,11 @@ namespace
 	// the bank or stopped in the air ("there"), rose 2 m and fell back, twice;
 	// the user got up in armor jumping again and again (2026-10-23). Not
 	// again where it failed twice lately: a way round then
-	bool StartClimb(CPlayer* pMe, const Vec3& pos, const Vec3& dir, float rise, const char* why, bool terrain = false)
+	bool StartClimb(CPlayer* pMe, const Vec3& pos, const Vec3& dir, float rise, const char* why, bool terrain = false, float most = 2.8f, int mode = 0,
+		const Vec3* pStart = 0)
 	{
 		const float now = Now();
-		if (s_bot.climbUntil > 0.0f || rise < 0.45f || rise > 2.8f)
+		if (s_bot.climbUntil > 0.0f || rise < 0.45f || rise > most)
 			return false;
 		const bool samePlace = Dist2D(pos, s_bot.climbPlace) < 3.0f && now - s_bot.climbPlaceAt < 60.0f;
 		if (samePlace && s_bot.climbFails >= 2)
@@ -1740,9 +2272,24 @@ namespace
 		if (strength && !(pSuit && pSuit->GetSuitEnergy() >= 90.0f))
 			return false;
 		// no room over its head here (a bridge's deck): a step along the face
-		// to where there is, then up from there
-		Vec3 start = pos;
-		if (!HeadRoom(pMe, pos, rise + 0.3f))
+		// to where there is, then up from there. From a take-off of its own
+		// (up to the leader: FindWayUp): room there, under an eave also a
+		// little toward the edge, or none
+		Vec3 start = pStart ? *pStart : pos;
+		if (pStart && (!HeadRoom(pMe, start, rise + 0.3f) || (mode && !HeadRoom(pMe, start + dir * 0.45f, rise + 0.5f))))
+		{
+			if (!samePlace || s_bot.climbFails == 0)
+				Event("no room over its head to climb the %.1f m up to the edge", rise);
+			if (!samePlace)
+			{
+				s_bot.climbPlace = pos;
+				s_bot.climbFails = 0;
+			}
+			s_bot.climbPlaceAt = now;
+			++s_bot.climbFails;
+			return false;
+		}
+		if (!pStart && !HeadRoom(pMe, pos, rise + 0.3f))
 		{
 			const Vec3 along(dir.y, -dir.x, 0.0f);
 			bool found = false;
@@ -1776,19 +2323,23 @@ namespace
 		s_bot.climbDir = dir;
 		s_bot.climbDir.z = 0.0f;
 		s_bot.climbDir.NormalizeSafe(Vec3(0, 1, 0));
-		s_bot.climbFromZ = pos.z;
+		s_bot.climbFromZ = pStart ? start.z : pos.z;
 		s_bot.climbRise = rise;
 		s_bot.climbJumps = 0;
 		s_bot.climbStart = start;
-		s_bot.climbPhase = Dist2D(start, pos) > 0.3f ? 3 : 0;
+		s_bot.climbMode = mode;
+		s_bot.climbOver = false;
+		// (under an eave: from right at the take-off, no step back for a run)
+		s_bot.climbPhase = Dist2D(start, pos) > 0.3f ? 3 : mode ? 1 : 0;
 		s_bot.climbGroundAt = -1.0f;
 		s_bot.climbPhaseAt = now;
 		s_bot.climbStrength = strength;
 		s_bot.climbWasAir = false;
 		s_bot.climbSeenAt = now;
+		s_bot.slidePressed = false;
 		if (strength)
 			s_bot.strengthJumpAt = now;
-		Event("climbs %.1f m (%s)%s%s", rise, why, strength ? " with the strength" : "", s_bot.climbPhase == 3 ? ", from a step along it (no room over its head here)" : "");
+		Event("climbs %.1f m (%s)%s%s", rise, why, strength ? " with the strength" : "", mode ? ", straight up, on over the edge at the top" : s_bot.climbPhase == 3 && !pStart ? ", from a step along it (no room over its head here)" : "");
 		return true;
 	}
 
@@ -1814,11 +2365,18 @@ namespace
 			s_bot.climbGroundAt = -1.0f;
 		else if (s_bot.climbGroundAt < 0.0f)
 			s_bot.climbGroundAt = now;
-		// (up there and standing a moment: not partway up a bank, sliding back)
-		const bool up = pos.z >= s_bot.climbFromZ + s_bot.climbRise - 0.3f && s_bot.climbGroundAt >= 0.0f && now - s_bot.climbGroundAt > 0.3f;
+		// (over a fence: down on the far side, about as high as it began)
+		const float overBy = s_bot.climbOver ? (pos - s_bot.climbStart).Dot(s_bot.climbDir) : 0.0f;
+		const bool beyond = s_bot.climbOver && overBy >= s_bot.climbOverDist && pos.z < s_bot.climbFromZ + 1.0f;
+		// (up there and standing a moment: not partway up a bank, sliding back;
+		// a roof's eave is a little lower than where it was measured)
+		const bool up = (s_bot.climbOver ? beyond : pos.z >= s_bot.climbFromZ + s_bot.climbRise - (s_bot.climbMode ? 0.6f : 0.3f)) && s_bot.climbGroundAt >= 0.0f && now - s_bot.climbGroundAt > 0.3f;
 		if (up)
 		{
-			Event("up %.1f m after %d jump%s (%.1f s)", pos.z - s_bot.climbFromZ, s_bot.climbJumps, s_bot.climbJumps == 1 ? "" : "s", now - s_bot.climbSince);
+			if (s_bot.climbOver)
+				Event("over the %.1f m in the way after %d jump%s (%.1f s)", s_bot.climbRise, s_bot.climbJumps, s_bot.climbJumps == 1 ? "" : "s", now - s_bot.climbSince);
+			else
+				Event("up %.1f m after %d jump%s (%.1f s)", pos.z - s_bot.climbFromZ, s_bot.climbJumps, s_bot.climbJumps == 1 ? "" : "s", now - s_bot.climbSince);
 			s_bot.climbUntil = 0.0f;
 			s_bot.strengthJumpAt = -1.0f;
 			s_bot.progAt = now;
@@ -1831,6 +2389,18 @@ namespace
 		// failure here - two of those and it never climbed that bank again)
 		if (s_bot.climbStrength && s_bot.climbPhase != 2 && !(pSuit && pSuit->GetSuitEnergy() >= 70.0f))
 		{
+			// (over a fence, a jump that fell back: a failure here, or it never
+			// reaches its two and keeps the catch-up off for good, the review)
+			if (s_bot.climbOver && s_bot.climbJumps > 0)
+			{
+				if (!(Dist2D(pos, s_bot.climbPlace) < 3.0f && now - s_bot.climbPlaceAt < 60.0f))
+				{
+					s_bot.climbPlace = pos;
+					s_bot.climbFails = 0;
+				}
+				s_bot.climbPlaceAt = now;
+				++s_bot.climbFails;
+			}
 			Event("waits for the suit's energy to climb the %.1f m", s_bot.climbRise);
 			s_bot.climbUntil = 0.0f;
 			s_bot.strengthJumpAt = -1.0f;
@@ -1858,6 +2428,24 @@ namespace
 			s_bot.strengthJumpAt = now;
 		// (in the strength mode before the strength jump)
 		const bool ready = !s_bot.climbStrength || (pSuit && pSuit->GetMode() == NANOMODE_STRENGTH);
+		// (landed up there: still till that is sure, not a step back toward
+		// the edge for another run, no jump again)
+		const bool landedUp = !inAir && (s_bot.climbOver ? beyond : pos.z >= s_bot.climbFromZ + s_bot.climbRise - (s_bot.climbMode ? 0.6f : 0.3f));
+		if (s_bot.climbPhase == 2 && landedUp)
+		{
+			s_ctl.moveDir.zero();
+			s_ctl.jump = false;
+			s_bot.climbWasAir = false;
+			return true;
+		}
+		// (over a fence, landed on its top: on over the far edge)
+		if (s_bot.climbOver && s_bot.climbPhase == 2 && !inAir && pos.z >= s_bot.climbFromZ + 1.0f && now < s_bot.climbUntil)
+		{
+			s_ctl.moveDir = s_bot.climbDir;
+			s_ctl.jump = false;
+			s_bot.climbWasAir = false;
+			return true;
+		}
 		if (s_bot.climbPhase == 2)
 		{
 			// landed below: a step back, a run, a jump again (sliding down a
@@ -1879,6 +2467,14 @@ namespace
 		// (a run at it: a take-off pressed against a steep bank has no speed on
 		// into it, the air adds little - up to the top's height a metre out,
 		// then back down, again and again; a jump with a run got up)
+		// (up to the leader: from the take-off itself, no run - a run in under
+		// an eave takes the head into the roof's edge before the feet are over it)
+		if (s_bot.climbMode && s_bot.climbPhase == 0)
+		{
+			s_bot.climbPhase = Dist2D(pos, s_bot.climbStart) > 0.4f ? 3 : 1;
+			s_bot.climbPhaseAt = now;
+			s_bot.climbPressed = false;
+		}
 		if (s_bot.climbPhase == 0 && (Dist2D(pos, s_bot.climbStart) > 1.4f || now - s_bot.climbPhaseAt > 1.0f))
 		{
 			s_bot.climbPhase = 1;
@@ -1893,7 +2489,17 @@ namespace
 		Vec3 toStart = s_bot.climbStart - pos;
 		toStart.z = 0.0f;
 		s_ctl.moveDir = s_bot.climbPhase == 3 ? toStart.GetNormalizedSafe(s_bot.climbDir) : s_bot.climbPhase == 0 ? -s_bot.climbDir : s_bot.climbDir;
-		s_ctl.sprint = s_bot.climbPhase == 1;
+		s_ctl.sprint = s_bot.climbPhase == 1 && !s_bot.climbMode;
+		// (up to the leader: still at the take-off, straight up in the air, and
+		// on over the edge once the feet are about as high as it; in the air the
+		// suit keeps 1.5 m/s of control at least)
+		// (over a fence: on across once it is crossing, coming down too)
+		if (s_bot.climbMode && (s_bot.climbPhase == 1 || (s_bot.climbPhase == 2 && pos.z < s_bot.climbFromZ + s_bot.climbRise - 0.5f))
+			&& !(s_bot.climbOver && s_bot.climbPhase == 2 && overBy > 0.2f))
+			s_ctl.moveDir.zero();
+		// (past it: straight down, not on over what may be beyond)
+		if (s_bot.climbOver && overBy >= s_bot.climbOverDist)
+			s_ctl.moveDir.zero();
 		// (facing it all the time: no slower backwards, the run straight in)
 		s_ctl.look = true;
 		s_ctl.yaw = Yaw(s_bot.climbDir);
@@ -1903,7 +2509,9 @@ namespace
 		const bool facing = Vec3(view.x, view.y, 0.0f).GetNormalizedSafe(Vec3(0, 1, 0)).Dot(s_bot.climbDir) > 0.9f;
 		// (at the foot: the feet going up the bank, at the place it began, or
 		// long enough on the way back to it)
-		const bool atFoot = pos.z > s_bot.climbFromZ + 0.2f || Dist2D(pos, s_bot.climbStart) < 0.5f || now - s_bot.climbPhaseAt > 0.8f;
+		// (over a fence, begun at a run: it slides on along it from where it began,
+		// and stood there with no jump to the end, the review)
+		const bool atFoot = s_bot.climbOver || pos.z > s_bot.climbFromZ + 0.2f || Dist2D(pos, s_bot.climbStart) < 0.5f || (now - s_bot.climbPhaseAt > 0.8f && !s_bot.climbMode);
 		s_ctl.jump = s_bot.climbPhase == 1 && ready && facing && now - s_bot.climbPhaseAt > 0.15f && atFoot;
 		if (s_ctl.jump)
 			s_bot.climbPressed = true;
@@ -1958,6 +2566,11 @@ namespace
 		IEntity* pLoot = s_bot.loot ? gEnv->pEntitySystem->GetEntity(s_bot.loot) : 0;
 		return pLoot && Dist2D(goal, pLoot->GetWorldPos()) < 1.5f;
 	}
+
+	// (on the way to a downed teammate, to below the edge of what the one it follows
+	// stands on: over a fence too; nobody is put next to him on those ways, the gate
+	// would keep it from him for good, the review)
+	bool s_mayVault = false;
 
 	bool MoveTo(CPlayer* pMe, const Vec3& to, float stopAt, bool mayRun, bool mayCatchUp, const char* toName)
 	{
@@ -2017,10 +2630,15 @@ namespace
 			s_bot.arriveBlockedSince = -1.0f;
 		if (reached)
 		{
+			if (OnTrail(to))
+				s_walk.trailUntil = -100.0f;
+			s_walk.running = false;
 			s_ctl.moveDir.zero();
 			s_bot.stuck = 0;
 			s_bot.progAt = now;
 			s_bot.slideUntil = 0.0f;
+			s_bot.pressTries = 0;
+			s_bot.pressLeft = 1e9f;
 			s_bot.farSince = -1;
 			return true;
 		}
@@ -2034,6 +2652,8 @@ namespace
 			s_bot.progAt = now;
 			s_bot.stuck = 0;
 			s_bot.slideUntil = 0.0f;
+			s_bot.pressTries = 0;
+			s_bot.pressLeft = 1e9f;
 		}
 		s_bot.progSeen = now;
 		// around what is in the way, by the host's navigation (straight
@@ -2045,6 +2665,7 @@ namespace
 			s_bot.toClear = ClearWay(pMe, pos, to);
 		}
 		const bool blocked = s_bot.stuck > 0 || !s_bot.toClear;
+		PinnedStep(pMe, pos, to, dist, mayCatchUp, toName);
 		const Vec3 next = Waypoint(pMe, pos, to, dist, blocked);
 		if (s_bot.progPath != s_bot.pathAt)
 		{
@@ -2071,7 +2692,7 @@ namespace
 		// to go straight to the goal, found none through the wall and led it
 		// into the wall nearest to him (the user's game of 2026-10-17: 20-30
 		// s inside the bridge house by the door the host's way went out of)
-		const bool hostWay = !s_bot.path.empty() && now - s_bot.pathAt < 12.0f && Dist2D(s_bot.pathGoal, to) < 4.0f;
+		const bool hostWay = !s_bot.path.empty() && ((now - s_bot.pathAt < 12.0f && Dist2D(s_bot.pathGoal, to) < 4.0f) || OnTrail(to));
 		const bool navDetour = hostWay && WayLeft(pos, to) > 1.3f * dist + 1.0f;
 		const Vec3 target = dist < 14.0f && !navDetour ? to : next;
 		const float toTarget = Dist2D(pos, target);
@@ -2122,6 +2743,8 @@ namespace
 					looked += more;
 				}
 				s_bot.localFound = found;
+				if (!found)
+					s_bot.noWayAt = now;
 				// (its own squares found no way to the goal itself: the host's
 				// long way round is taken for it then, see Waypoint)
 				if (!found && Dist2D(target, to) < 0.5f)
@@ -2176,10 +2799,11 @@ namespace
 				if (moved)
 				{
 					++s_bot.localPlans;
-					CryLogAlways("[CoopAgent] a way round to %s close by: %s%s (%d squares looked at, %.1f ms, %.2f m squares%s%s)", toName && *toName ? toName : "where it goes",
+					CryLogAlways("[CoopAgent] a way round to %s close by: %s%s (%d squares looked at, %.1f ms, %.2f m squares%s%s%s)", toName && *toName ? toName : "where it goes",
 						local.empty() ? "none" : string().Format("%d corners, %.1f m to the point %.1f m away", (int)local.size(),
 							WayLeftOf(pos, local), toTarget).c_str(), local.empty() ? "" : string().Format(", %s", plan).c_str(), looked,
-						(gEnv->pTimer->GetAsyncCurTime() - t0) * 1000.0f, cell, why.empty() ? "" : "; blocked round it: ", why.c_str());
+						(gEnv->pTimer->GetAsyncCurTime() - t0) * 1000.0f, cell, why.empty() ? "" : "; blocked round it: ", why.c_str(),
+						s_gridSlopeRefused ? string().Format("; %d steps up a slope too steep", s_gridSlopeRefused).c_str() : "");
 				}
 				s_bot.localFor = target;
 				s_bot.localAt = now;
@@ -2193,15 +2817,25 @@ namespace
 			local.clear();
 		const float tail = Dist2D(target, to) < 0.01f ? 0.0f : WayLeft(target, to);
 		const float left = local.empty() ? WayLeft(pos, to) : WayLeftOf(pos, local) + Dist2D(local.back(), target) + tail;
+		s_bot.moveLeft = left;
+		s_bot.moveLeftFor = to;
+		s_bot.moveLeftAt = now;
+		s_walk.moveFrame = s_walk.frame;
+		s_walk.moveBeyond = left - stopAt;
 		if (left < s_bot.progBest - 0.5f)
 		{
 			// (nearer only in the air, on a jump onto a ledge it fell back
 			// from: not counted)
 			const bool jumping = s_bot.climbUntil > 0.0f || (now - s_bot.jumpAt < 2.0f && Dist2D(pos, s_bot.sjPlace) < 3.0f && s_bot.sjTries >= 2);
-			if (s_bot.progBest < 1e8f && !jumping)
+			// (back from a step aside to where it pressed on is no gain: the looks began
+			// again each time, and the one it follows never had it put next to him, the
+			// review)
+			if (s_bot.progBest < 1e8f && !jumping && left < s_bot.pressLeft - 0.5f)
 			{
 				s_bot.progAt = now;
 				s_bot.stuck = 0;
+				s_bot.pressTries = 0;
+				s_bot.pressLeft = 1e9f;
 			}
 			s_bot.progBest = left;
 		}
@@ -2238,6 +2872,42 @@ namespace
 			if (ledge > 0.0f)
 				StartClimb(pMe, pos, d / dist, ledge, "a bank up to where it goes", terrain);
 		}
+		// a fence, a closed gate right ahead with the one it follows beyond and no
+		// way found: over it with a strength jump, as a player does. Every climb
+		// above is for getting UP onto something, and it pressed 20 s against the
+		// harbour's closed gate (2.9 m, 15 cm thick) the host had jumped over, until
+		// it was put next to him (the user's game of 2026-10-26). Not while the
+		// host's way goes round by a door, unless that gets it nowhere
+		if ((mayCatchUp || s_mayVault) && !s_bot.toClear && s_bot.climbUntil <= 0.0f && now >= s_bot.fenceLookAt && (now - s_bot.noWayAt < 4.0f || s_bot.stuck > 0)
+			&& (!navDetour || s_bot.stuck > 0) && dist > 0.5f && dist < 60.0f && now - s_bot.hitAt > 6.0f && !s_bot.retreating && !(s_bot.enemy && now - s_bot.enemySeenAt < 8.0f) && !GoingToLoot(to))
+		{
+			// (a timer of its own: the bank's look above spends its own every time, and
+			// to one higher up beyond a gate this one never came, the review)
+			s_bot.fenceLookAt = now + 0.25f;
+			const Vec3 ahead[2] = { d / dist, dir };
+			for (int k = 0; k < 2; ++k)
+			{
+				float height = 0.0f, thick = 0.0f, faceDist = 0.0f;
+				Vec3 across(ZERO), face(ZERO);
+				if (!FenceAhead(pMe, pos, ahead[k], height, thick, faceDist, across, face) || (to - face).Dot(across) <= 0.5f)
+					continue;
+				s_bot.fenceLookAt = now + 0.5f;
+				// (right at it: an air's control of 1.65 m/s does not cross a metre more)
+				const bool failedHere = Dist2D(pos, s_bot.climbPlace) < 3.0f && now - s_bot.climbPlaceAt < 60.0f && s_bot.climbFails > 0;
+				if (faceDist < 0.9f && StartClimb(pMe, pos, across, height, "over what is in the way", false, 3.3f, 1))
+				{
+					s_bot.climbOver = true;
+					s_bot.climbOverDist = faceDist + thick + 0.35f;
+					// (the catch-up waits for it, not when it fell back here already)
+					if (!failedHere)
+					{
+						s_bot.unreachSince = -1.0f;
+						s_bot.progAt = now;
+					}
+				}
+				break;
+			}
+		}
 		// no nearer for a while: a fresh way from where it stands and a few
 		// steps along what is in the way (first to the side the way goes,
 		// then to the other, longer each time); a jump only onto something
@@ -2247,6 +2917,10 @@ namespace
 		const float stalled = now - s_bot.progAt;
 		if (s_bot.stuck < 8 && stalled > s_stages[s_bot.stuck])
 		{
+			// (on the same place as at the last look: what holds it is under everything it
+			// looks with, the way free to all of it)
+			const bool pressed = s_bot.stuck >= 1 && Dist2D(pos, s_bot.stageAt) < 0.3f && s_bot.climbUntil <= 0.0f;
+			s_bot.stageAt = pos;
 			++s_bot.stuck;
 			++s_bot.stuckTimes;
 			s_bot.pathAt = -100.0f;    // the way it had led nowhere: a new one
@@ -2257,6 +2931,7 @@ namespace
 				along = -along;
 			s_bot.slideDir = along;
 			s_bot.slideUntil = now + 1.0f + 0.5f * (float)s_bot.stuck;
+			s_bot.slidePressed = false;
 			const bool low = LowObstacleAhead(pMe, pos, dir);
 			if (low)
 				s_ctl.jump = true;
@@ -2279,6 +2954,56 @@ namespace
 			}
 			Event("no nearer to %s for %.0f s (%.0f m to go): a new way, a way round close by%s", toName && *toName ? toName : "where it goes",
 				stalled, dist, low ? ", a jump over something low" : "");
+			// pressing on with a way "found": nothing above moves it (a step along what is
+			// in the way only with no way, a jump only at something it sees, and a walk to a
+			// downed teammate is never put next to him). It stood 40 s 8 m from the downed
+			// host, pressing east on the line of the harbour's rails (run 261031-104416).
+			// A jump, as a player does; the next time a step ahead to one side, then a jump,
+			// then the other side
+			if (pressed && !low && s_bot.climbUntil <= 0.0f)
+			{
+				++s_bot.pressTries;
+				s_bot.pressLeft = left;
+				if (!(s_bot.pressTries & 1))
+				{
+					const Vec3 base = (s_bot.stuck & 1) ? along : -along;
+					const Vec3 side = (s_bot.pressTries & 2) ? base : -base;
+					// (not over an edge, not into the water: a step leaves the plan, and the
+					// plan's squares are what keeps off a roof's edge or a quay's)
+					auto stepFree = [&](const Vec3& s) -> bool
+					{
+						const Vec3 at = pos + s * 1.5f;
+						IPhysicalEntity* pSelf = pMe->GetEntity()->GetPhysics();
+						ray_hit ground;
+						if (!gEnv->pPhysicalWorld->RayWorldIntersection(at + Vec3(0, 0, 1.0f), Vec3(0, 0, -1.7f), ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid,
+							WALK_GEOM, &ground, 1, &pSelf, pSelf ? 1 : 0))
+							return false;
+						const float water = gEnv->p3DEngine->GetWaterLevel(&ground.pt);
+						return water <= WATER_LEVEL_UNKNOWN || water < ground.pt.z + 0.5f;
+					};
+					const Vec3 one = (dir + side).GetNormalizedSafe(side), other = (dir - side).GetNormalizedSafe(-side);
+					if (stepFree(one) || stepFree(other))
+					{
+						s_bot.slideDir = stepFree(one) ? one : other;
+						s_bot.slidePressed = true;
+					}
+				}
+				const bool step = s_bot.slidePressed;
+				if (!step)
+				{
+					s_ctl.jump = true;
+					s_bot.jumpAt = now;
+				}
+				pe_status_living live;
+				IPhysicalEntity* pLive = pMe->GetEntity()->GetPhysics();
+				if (pLive && pLive->GetStatus(&live))
+				{
+					IEntity* pOn = live.pGroundCollider ? gEnv->pEntitySystem->GetEntityFromPhysics(live.pGroundCollider) : 0;
+					Event("presses on at %.1f %.1f %.1f, nothing in its way it sees: %s (asks %.1f m/s, moves %.1f; the ground's slope %.2f %.2f %.2f, on %s%s)", pos.x, pos.y, pos.z,
+						step ? "a step aside" : "a jump", live.velRequested.GetLength(), live.vel.GetLength(), live.groundSlope.x, live.groundSlope.y, live.groundSlope.z,
+						pOn ? pOn->GetName() : live.pGroundCollider ? "the level" : "nothing", live.bStuck ? ", stuck" : "");
+				}
+			}
 		}
 		// (close to him too, long without getting anywhere: inside a hut, it
 		// outside by the wall, it pressed against that wall for good)
@@ -2308,11 +3033,15 @@ namespace
 		}
 		else
 			s_bot.circleSince = -1.0f;
-		if (now < s_bot.slideUntil && local.empty())
+		if (now < s_bot.slideUntil && (local.empty() || s_bot.slidePressed))
 		{
 			// past its end: the way to the point is free again
-			if (ClearWay(pMe, pos, next))
+			// (a step from where it pressed on: a little way off that place is all it is for)
+			if (s_bot.slidePressed ? Dist2D(pos, s_bot.stageAt) > 1.2f : ClearWay(pMe, pos, next))
+			{
 				s_bot.slideUntil = 0.0f;
+				s_bot.slidePressed = false;
+			}
 			else
 				dir = s_bot.slideDir;
 		}
@@ -2342,7 +3071,34 @@ namespace
 			s_ctl.moveDir = Steer(pMe, pos, dir);
 		else
 			s_ctl.moveDir = local.empty() ? dir : Dist2D(local[0], pos) < 1.5f ? Centered(pMe, pos, dir) : dir;
-		s_ctl.sprint = mayRun && dist > 15.0f;
+		if (OldMove())
+			s_ctl.sprint = mayRun && dist > 15.0f;
+		else
+		{
+			// runs as a player does by the way left (round a rock, along a way),
+			// on from 12 m, off under 6; not in a climb, a doorway, round a corner of
+			// its own way close by, toward an edge or water a little ahead
+			if (Dist2D(s_walk.runFor, to) > 4.0f)
+				s_walk.running = false;
+			s_walk.runFor = to;
+			s_walk.snapOk = !s_bot.doorMode && (local.empty() || Dist2D(local[0], pos) > 2.5f);
+			bool ground = true;
+			if (mayRun && s_walk.snapOk && left > 6.0f)
+			{
+				const Vec3 ahead = pos + s_ctl.moveDir.GetNormalizedSafe(dir) * 3.0f;
+				ray_hit hit;
+				IPhysicalEntity* pSelf = pMe->GetEntity()->GetPhysics();
+				ground = gEnv->pPhysicalWorld->RayWorldIntersection(ahead + Vec3(0, 0, 1.5f), Vec3(0, 0, -3.5f), ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid,
+					WALK_GEOM, &hit, 1, &pSelf, pSelf ? 1 : 0) > 0;
+				if (ground)
+				{
+					const float water = gEnv->p3DEngine->GetWaterLevel(&hit.pt);
+					ground = water <= WATER_LEVEL_UNKNOWN || water < hit.pt.z + 0.5f;
+				}
+			}
+			s_walk.running = mayRun && s_bot.climbUntil <= 0.0f && s_walk.snapOk && ground && left > (s_walk.running ? 6.0f : 12.0f);
+			s_ctl.sprint = s_walk.running;
+		}
 		ClimbStep(pMe, pos);
 		return false;
 	}
@@ -2351,9 +3107,74 @@ namespace
 	{
 		const Vec3 d = at - eye;
 		s_ctl.look = true;
+		s_ctl.lookAim = false;
 		s_ctl.yaw = Yaw(d);
 		s_ctl.pitch = Pitch(d);
 		s_ctl.turnRate = rate;
+	}
+
+	// facing the way it walks, as a player walks: on every walk where nothing
+	// else has the view (to the LAW's place, to a thing, to the leader's vehicle
+	// it walked with the view left where it was, sideways and backwards; the
+	// user's game of 2026-11-02), and on a walk of more than 8 m with an enemy
+	// picked it has not seen for a moment (it aimed at him through the hill).
+	// A climb has the view (it faces what it climbs, steps back for a run)
+	void FaceStep(CPlayer* pMe)
+	{
+		if (OldMove() || !pMe || s_ctl.moveDir.GetLengthSquared() < 0.01f || s_bot.climbUntil > 0.0f || pMe->GetLinkedVehicle())
+			return;
+		const bool aimStale = s_ctl.lookAim && Now() - s_walk.aimSeenAt > 1.5f && s_walk.moveFrame == s_walk.frame && s_walk.moveBeyond > 8.0f;
+		if (s_ctl.look && !aimStale)
+			return;
+		s_walk.facedFrame = s_walk.frame;
+		s_ctl.look = true;
+		s_ctl.lookAim = false;
+		s_ctl.yaw = Yaw(s_ctl.moveDir);
+		s_ctl.pitch = 0.0f;
+		s_ctl.turnRate = 5.0f;
+	}
+
+	// the leader's trail: where he walked, as its own game has him, a point a
+	// metre (a teleport, a ride: a new trail). His body is its last point
+	void TrailStep(IActor* pLeader)
+	{
+		if (OldMove() || !pLeader)
+			return;
+		std::vector<Vec3>& t = s_walk.trail;
+		if (pLeader->GetEntityId() != s_walk.trailOf)
+		{
+			t.clear();
+			s_walk.trailOf = pLeader->GetEntityId();
+		}
+		if (pLeader->GetLinkedVehicle())
+			return;
+		const Vec3 p = pLeader->GetEntity()->GetWorldPos();
+		// (a copy put somewhere strange: deep under the terrain, high over it)
+		const float ground = gEnv->p3DEngine->GetTerrainElevation(p.x, p.y);
+		if (p.z < ground - 40.0f || p.z > ground + 60.0f)
+			return;
+		// (in the air - a jump down a roof, a cliff - no walk; swimming none
+		// either: a trail with a gap there starts afresh)
+		pe_status_living live;
+		IPhysicalEntity* pPhys = pLeader->GetEntity()->GetPhysics();
+		if (pPhys && pPhys->GetStatus(&live) && live.bFlying)
+			return;
+		const float water = gEnv->p3DEngine->GetWaterLevel(&p);
+		if (water > WATER_LEVEL_UNKNOWN && water > p.z + 0.6f)
+		{
+			t.clear();
+			return;
+		}
+		if (!t.empty())
+		{
+			if (t.back().GetDistance(p) > 8.0f || t.back().z - p.z > 1.5f)
+				t.clear();
+			else if (Dist2D(t.back(), p) < 1.0f && fabsf(t.back().z - p.z) < 0.7f)
+				return;
+		}
+		t.push_back(p);
+		if (t.size() > 600)
+			t.erase(t.begin(), t.begin() + 100);
 	}
 
 	// ------------------------------------------------------------------
@@ -2471,7 +3292,9 @@ namespace
 			if (d > 1.3f)
 			{
 				MoveTo(pMe, middle, 1.2f, d > 5.0f, false, s_carry.name.c_str());
-				LookAt(eye, middle, 6.0f);
+				// (at it close by or in a straight walk; else along its way, FaceStep)
+				if (OldMove() || (s_bot.climbUntil <= 0.0f && (d < 6.0f || s_bot.toClear)))
+					LookAt(eye, middle, 6.0f);
 			}
 			else
 			{
@@ -2603,6 +3426,9 @@ namespace
 	// the best weapon in the hands (not in the middle of a reload)
 	void ChooseWeapon(CPlayer* pMe, bool now)
 	{
+		// (not the LAW, the C4 or the detonator away while it uses them)
+		if (s_heavy.phase != 0)
+			return;
 		if (!now && Now() < s_bot.weaponAt)
 			return;
 		s_bot.weaponAt = Now() + 1.0f;
@@ -2642,6 +3468,28 @@ namespace
 			return true;
 		s_bot.lootFailed.erase(it);
 		return false;
+	}
+
+	// lying with no owner for a moment: what the server gives a player comes
+	// to this game first as a weapon with no owner where he stands, his
+	// pick-up of it a moment later. Right after the host's revive it went for
+	// his new shotgun at his head, 1 m off, and its game crashed as the hand
+	// came back (2026-11-04). Owned or hidden meanwhile: the count starts again
+	bool LootSettled(EntityId id)
+	{
+		static const bool s_old = getenv("COOP_TEST_OLD_LOOT") != 0;
+		if (s_old)
+			return true;
+		if (s_bot.lootSeen.size() > 512)
+			s_bot.lootSeen.clear();
+		const float now = Now();
+		std::map<EntityId, float>::iterator it = s_bot.lootSeen.find(id);
+		if (it == s_bot.lootSeen.end() || it->second > now)
+		{
+			s_bot.lootSeen[id] = now;
+			return false;
+		}
+		return now - it->second >= 1.5f;
 	}
 
 	// this one, and what lies with it (the rest of a box's content behind
@@ -2722,15 +3570,23 @@ namespace
 		IItemSystem* pItems = g_pGame->GetIGameFramework()->GetIItemSystem();
 		IInventory* pInventory = pMe->GetInventory();
 		IEntity* pFound = 0;
+		bool foundSettled = false;
 		float foundDist = range;
 		for (int i = 0; i < query.nCount; ++i)
 		{
 			IEntity* pEntity = query.pEntities[i];
-			if (!pEntity || pEntity->IsHidden() || LootGivenUp(pEntity->GetId()))
+			if (!pEntity || LootGivenUp(pEntity->GetId()))
 				continue;
 			IItem* pItem = pItems->GetItem(pEntity->GetId());
-			if (!pItem || pItem->GetOwnerId())
+			if (!pItem || pItem->GetOwnerId() || pEntity->IsHidden())
+			{
+				if (pItem)
+					s_bot.lootSeen.erase(pEntity->GetId());
 				continue;
+			}
+			// (each one counted from when it is first seen so; the nearest one
+			// not yet settled is waited for, not passed for one farther off)
+			const bool settled = LootSettled(pEntity->GetId());
 			const char* cls = pEntity->GetClass()->GetName();
 			const int rank = WeaponRank(cls);
 			const bool have = pInventory && pInventory->GetItemByClass(pEntity->GetClass()) != 0;
@@ -2769,21 +3625,45 @@ namespace
 				IPhysicalEntity* skip[2] = { pMe->GetEntity()->GetPhysics(), pEntity->GetPhysics() };
 				ray_hit wall;
 				// (walls only: the ray to an item lying on rolling ground
-				// grazed the ground and hid it)
-				if (FirstBlock(from, at - from, ent_static, skip, 2, wall, eT_See) && wall.dist < at.GetDistance(from) - 0.5f)
+				// grazed the ground and hid it; a railing, an invisible wall is
+				// one to the feet, whatever the eyes see through it)
+				if (FirstBlock(from, at - from, ent_static, skip, 2, wall, eT_Walk) && wall.dist < at.GetDistance(from) - 0.5f)
 					continue;
 				foundDist = d;
 				pFound = pEntity;
+				foundSettled = settled;
 			}
 		}
-		return pFound;
+		return foundSettled ? pFound : 0;
 	}
 
 	// goes to what it found on the ground, looks at it, takes it (the use
 	// key, as a player: the hand reaches for it); true while busy with it
 	bool Loot(CPlayer* pMe, const Vec3& pos, const Vec3& eye, bool fighting)
 	{
+		if (s_heavy.phase != 0)
+			return false;
 		IEntity* pLoot = s_bot.loot ? gEnv->pEntitySystem->GetEntity(s_bot.loot) : 0;
+		// (the LAW or C4 it goes to pick up for a vehicle to destroy: not
+		// left for the one it follows walking on, nor given up so soon; but
+		// not in a fight, nor 60 m from him)
+		bool errand = s_bot.loot && s_bot.loot == s_heavy.fetch;
+		if (errand)
+		{
+			IActor* pLead = FollowedLeader();
+			const bool farOff = pLead && Dist2D(pLead->GetEntity()->GetWorldPos(), pos) > 60.0f;
+			if (fighting || Now() - s_bot.hitAt < 3.0f || farOff)
+			{
+				Event("leaves the %s for now: %s", s_bot.lootClass.c_str(), farOff ? "too far from the one it follows" : "a fight on");
+				// (no other one either for 20 s: by Harbor's warehouse it went for
+				// a LAW, a C4, a LAW again between the soldiers coming out)
+				s_bot.lootFailed[s_bot.loot] = Now() - 40.0f;
+				s_fetchPauseUntil = Now() + 20.0f;
+				s_bot.loot = 0;
+				s_heavy.fetch = 0;
+				return false;
+			}
+		}
 		IItem* pItem = pLoot ? g_pGame->GetIGameFramework()->GetIItemSystem()->GetItem(pLoot->GetId()) : 0;
 		if (s_bot.loot && (!pItem || pItem->GetOwnerId() || pLoot->IsHidden()))
 		{
@@ -2827,7 +3707,7 @@ namespace
 				pLoot->GetWorldPos().x, pLoot->GetWorldPos().y, pLoot->GetWorldPos().z);
 		}
 		// (the one it follows walked off meanwhile: after him, the box stays)
-		if ((s_bot.order == eO_Follow || s_bot.order == eO_Free) && BestWeapon(pMe) != 0)
+		if ((s_bot.order == eO_Follow || s_bot.order == eO_Free) && BestWeapon(pMe) != 0 && !errand)
 		{
 			IActor* pLead = s_bot.leader.empty() ? HostPlayer() : ActorByName(s_bot.leader.c_str());
 			if (pLead && pLead->GetHealth() > 0 && Dist2D(pLead->GetEntity()->GetWorldPos(), pos) > 14.0f)
@@ -2841,7 +3721,7 @@ namespace
 		// (in reach, use pressed again and again, not taken: the hand gets
 		// something else there)
 		// (or no nearer to it for 7 s: the way there is not the straight one)
-		if (Now() - s_bot.lootSince > 20.0f || (s_bot.lootUses >= 5 && s_bot.lootNear < 2.2f) || (s_bot.stuck >= 2 && Now() - s_bot.lootSince > 3.0f))
+		if (Now() - s_bot.lootSince > (errand ? 40.0f : 20.0f) || (s_bot.lootUses >= 5 && s_bot.lootNear < 2.2f) || (s_bot.stuck >= 2 && Now() - s_bot.lootSince > 3.0f))
 		{
 			// out of reach: something else
 			string why;
@@ -2929,14 +3809,109 @@ namespace
 			out.push_back(ActorOf(list[i].second));
 	}
 
+	// testing: env COOP_TEST_OLD_TACTICS=1 = it falls back, cloaks off and
+	// lies down from one soldier it sees as before 2026-11-03
+	bool OldTactics()
+	{
+		static const bool s_old = getenv("COOP_TEST_OLD_TACTICS") != 0;
+		return s_old;
+	}
+
+	// the fire on it lately: those who shot it, how many of them it sees (from
+	// its eyes, or standing up), and whether it is outgunned - a vehicle's gun,
+	// a gun's nest, three of them, or two with its armor or health going
+	struct SFire
+	{
+		int shooters, seen;
+		bool outgunned;
+		IActor* pSeen;          // the nearest of them it sees
+		float seenDist;
+		SFire(): shooters(0), seen(0), outgunned(false), pSeen(0), seenDist(0.0f) {}
+	};
+	// (pAssumed: the one it fights, taken for the shooter of a hit whose shooter
+	// is not known yet - the armor's energy drop comes a moment before the
+	// server's word of who fired: it cloaked off "hit in the open by" nobody
+	// from the one soldier it fought, the duel test of 2026-11-04)
+	SFire FireOn(CPlayer* pMe, const Vec3& eye, float within, float health, float energy, IActor* pAssumed = 0)
+	{
+		SFire f;
+		std::vector<IActor*> shooters;
+		RecentShooters(within, shooters);
+		if (shooters.empty() && pAssumed && pAssumed->GetHealth() > 0 && Hostile(pAssumed) && Now() - s_bot.hitAt < within)
+			shooters.push_back(pAssumed);
+		f.shooters = (int)shooters.size();
+		const Vec3 pos = pMe->GetEntity()->GetWorldPos();
+		const SStanceInfo* pStand = pMe->GetStanceInfo(STANCE_STAND);
+		const Vec3 standEye(pos.x, pos.y, pos.z + (pStand && pStand->viewOffset.z > 1.0f ? pStand->viewOffset.z : 1.6f));
+		for (size_t i = 0; i < shooters.size(); ++i)
+		{
+			IActor* p = shooters[i];
+			if (p->GetLinkedVehicle() || MountedGunOf(p))
+				f.outgunned = true;
+			const Vec3 aim = AimPoint(p->GetEntity());
+			if (Visible(pMe, eye, p->GetEntity(), aim) || Visible(pMe, standEye, p->GetEntity(), aim))
+			{
+				++f.seen;
+				const float d = aim.GetDistance(eye);
+				if (!f.pSeen || d < f.seenDist)
+				{
+					f.pSeen = p;
+					f.seenDist = d;
+				}
+			}
+		}
+		if (f.shooters >= 3 || (f.shooters == 2 && (energy < 60.0f || health < 0.75f)))
+			f.outgunned = true;
+		return f;
+	}
+
+	// one (or two, the suit still strong) shooting it that it sees, itself not
+	// badly hurt, no heavy gun: it shoots back, it does not run off - from one
+	// soldier at full health it ran to hide, and lay "hidden" in the road
+	// while he shot it (the user's game of 2026-11-03)
+	bool FightsBack(const SFire& f, float health)
+	{
+		return !OldTactics() && f.seen > 0 && !f.outgunned && health >= 0.6f && Now() - s_bot.heavyHitAt > 20.0f;
+	}
+
+	// it chose to shoot back where it is a moment ago (no cloaked move, no fall
+	// back): not running to a cover meanwhile - the run held every burst
+	float s_fightsBackAt = -100.0f;
+
+	void TellFightsBack(const SFire& f, float health, float energy, const char* instead)
+	{
+		static float s_toldAt = -100.0f;
+		if (Now() - s_toldAt < 8.0f || !f.pSeen)
+			return;
+		s_toldAt = Now();
+		Event("tactics: fights back at %s (%.0f m, %d of %d shooting it in sight; health %.0f %%, energy %.0f) instead of %s", f.pSeen->GetEntity()->GetName(),
+			f.seenDist, f.seen, f.shooters, health * 100.0f, energy, instead);
+	}
+
 	// a head that high above its feet there: none of them sees it (something
-	// solid between it and their eyes)
+	// solid between it and their eyes; not what their rounds fly through)
+	// (and its chest under the head, a little toward him: one ray to the head
+	// met a railing's top rail, the rounds went in between its bars - the
+	// review of the user's game of 2026-10-26; lying, the head only)
 	bool HiddenFrom(CPlayer* pMe, const Vec3& feet, float head, const std::vector<IActor*>& from)
 	{
 		const Vec3 p = feet + Vec3(0, 0, head);
 		for (size_t i = 0; i < from.size(); ++i)
-			if (from[i] && Visible(pMe, p, from[i]->GetEntity(), EyePos(from[i])))
+		{
+			if (!from[i])
+				continue;
+			const Vec3 eyes = EyePos(from[i]);
+			if (Visible(pMe, p, from[i]->GetEntity(), eyes, eT_Fire))
 				return false;
+			if (head >= 0.6f)
+			{
+				Vec3 toHim = eyes - p;
+				toHim.z = 0.0f;
+				toHim.NormalizeSafe(Vec3(0, 1, 0));
+				if (Visible(pMe, p - Vec3(0, 0, 0.35f) + toHim * 0.3f, from[i]->GetEntity(), eyes, eT_Fire))
+					return false;
+			}
+		}
 		return true;
 	}
 
@@ -2992,8 +3967,25 @@ namespace
 		Event("cloaks: %s (energy %.0f)", why, energy);
 	}
 
+	// a gun's nest or a vehicle's gun among those shooting it: down, not up in
+	// its fire (the stuck rule's case, 13 hits of a machine gun), the review
+	bool HeavyOnIt(IActor* pEnemy)
+	{
+		if (pEnemy && (pEnemy->GetLinkedVehicle() || MountedGunOf(pEnemy)))
+			return true;
+		std::vector<IActor*> recent;
+		RecentShooters(3.0f, recent);
+		for (size_t i = 0; i < recent.size(); ++i)
+			if (recent[i]->GetLinkedVehicle() || MountedGunOf(recent[i]))
+				return true;
+		return false;
+	}
+
 	bool Survive(CPlayer* pMe, const Vec3& pos, const Vec3& eye, IActor* pEnemy)
 	{
+		// (the one its caller shoots: none with its fire held, none in the
+		// revive's range, none it has no line of fire to)
+		IActor* const pFought = pEnemy;
 		const float health = (float)pMe->GetHealth() / (float)max(1, pMe->GetMaxHealth());
 		const bool underFire = Now() - s_bot.hitAt < 2.0f;
 		// shot by someone it does not see (from afar), or recovering: the
@@ -3067,6 +4059,35 @@ namespace
 		// came back, not 8: it stood in fire with no armor so)
 		const bool bare = HitsWithin(3.0f) >= 2 && energy < 20.0f && health < 0.8f && Now() - s_bot.recoveredAt > 3.0f;
 		const bool retreatNow = Now() - s_bot.retreatNowAt < 1.0f;
+		// (not from one it sees and can shoot, not badly hurt: shoots back)
+		const bool heavyNow = heavy && Now() - s_bot.recoveredAt > 2.0f;
+		// (the verdict of a hit holds till the next hit: one down behind his
+		// sandbags a moment is no reason to run - one frame out of its sight
+		// began a fall back, the review)
+		static float s_fightHit = -100.0f;
+		static bool s_fightOn = false;
+		if (!s_bot.retreating && !heavyNow && !retreatNow && health >= limit && (pounded || bare))
+		{
+			const float lastHit = s_hitTimes.empty() ? -100.0f : s_hitTimes.back();
+			if (lastHit != s_fightHit)
+			{
+				s_fightHit = lastHit;
+				const SFire fire = FireOn(pMe, eye, 3.0f, health, energy);
+				// (only when it does shoot back at one of them: its fire held, one
+				// out of its range, no line of fire to him - it stood in his fire
+				// shooting nobody, the review)
+				std::map<EntityId, SThreat>::const_iterator fought = pFought ? s_threats.find(pFought->GetEntityId()) : s_threats.end();
+				const bool shootsAShooter = fought != s_threats.end() && Now() - fought->second.last < 3.0f;
+				s_fightOn = shootsAShooter && FightsBack(fire, health);
+				if (s_fightOn)
+					TellFightsBack(fire, health, energy, pounded ? "falling back (hit twice, its armor going)" : "getting down (hit twice, no armor)");
+			}
+			if (s_fightOn && health >= 0.6f && Now() - s_bot.heavyHitAt > 20.0f)
+			{
+				s_fightsBackAt = Now();
+				return false;
+			}
+		}
 		if (!s_bot.retreating && (health < limit || pounded || bare || retreatNow))
 		{
 			s_bot.retreatNowAt = -100.0f;
@@ -3089,16 +4110,7 @@ namespace
 			// never where a heavy gun just hit it: its rounds go through planks;
 			// never by a vehicle shot half to pieces: the soldiers shoot it till
 			// it blows, as FindCover's wrecks, the review)
-			bool byWreck = false;
-			{
-				IVehicleIteratorPtr pVs = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
-				while (IVehicle* pV = pVs->Next())
-					if (!pV->IsDestroyed() && pV->GetDamageRatio() > 0.5f && Dist2D(pV->GetEntity()->GetWorldPos(), pos) < 8.0f)
-					{
-						byWreck = true;
-						break;
-					}
-			}
+			const bool byWreck = WreckNear(pos, 7.5f, 0.5f) != 0;
 			if (!retreatNow && Now() - s_bot.heavyHitAt > 1.5f && hiddenLying && !byWreck)
 			{
 				s_bot.coverBest = 0.0f;
@@ -3109,6 +4121,7 @@ namespace
 				s_bot.coverPeek = 3;
 				s_bot.coverProne = !hiddenCrouching;
 				s_bot.coverReachedAt = Now();
+				s_shotThrough = 0;
 				how = inCover ? (s_bot.coverProne ? "lies down in its cover" : "stays down in its cover")
 					: s_bot.coverProne ? "lies down where it is (hidden so)" : "gets down where it is (hidden crouching)";
 			}
@@ -3171,6 +4184,14 @@ namespace
 		if (!s_bot.haveCover)
 			AskCover(pEnemy);
 		if (s_bot.haveCover)
+			if (IVehicle* pWreck = CoverByWreck())
+			{
+				Event("its cover is by %s, shot half to pieces (%.2f): another one", pWreck->GetEntity()->GetName(), DamageOf(pWreck));
+				s_bot.haveCover = false;
+				s_bot.coverAskAt = Now() + 1.0f;
+				return true;
+			}
+		if (s_bot.haveCover)
 		{
 			// (cloaked it does not sprint: the energy went in two seconds so)
 			const bool cloaked = pSuit && pSuit->GetMode() == NANOMODE_CLOAK;
@@ -3180,7 +4201,7 @@ namespace
 			// stood 2 m before one, blocked at the knees, and took 13 hits of
 			// a machine gun; the autotester's companion-crossfire-camp)
 			// (along the way to it: round a rock the straight line grows first)
-			const float toCover = Dist2D(s_bot.cover, pos) <= 0.8f ? 0.0f : WayLeft(pos, s_bot.cover);
+			const float toCover = CoverLeft(pos);
 			if (toCover < s_bot.coverBest - 0.3f || toCover <= 0.0f)
 			{
 				s_bot.coverBest = toCover;
@@ -3189,8 +4210,35 @@ namespace
 			else if (Now() - s_bot.coverBestAt > 2.0f && Now() - s_bot.hitAt < 2.0f)
 			{
 				Event("cannot get to its cover (%.0f m) under fire: down where it is", toCover);
+				BadCover(s_bot.cover);
 				s_bot.haveCover = false;
 				s_bot.coverAskAt = Now() + 3.0f;
+				s_bot.retreatSince = min(s_bot.retreatSince, Now() - 4.0f);
+				return true;
+			}
+			// (no nearer to it for long, not hit: another one - it went to and
+			// fro at the side of the car it was to hide in, the user's game)
+			else if (Now() - s_bot.coverBestAt > 5.0f)
+			{
+				Event("cannot get to its cover (%.0f m, no nearer for 5 s): another one", toCover);
+				BadCover(s_bot.cover);
+				s_bot.haveCover = false;
+				s_bot.coverAskAt = Now() + 1.0f;
+				return true;
+			}
+			// (far to its cover under fire with no armor: that run is death with
+			// the gun down - 15 m round to a cover 11 m off, three of them
+			// shooting, health 157 to 4 on the way and not a shot, the test of
+			// 2026-11-03 on the user's Mine checkpoint. Down where it is,
+			// shooting back; the cover again once they let up. Not under a
+			// vehicle's gun or a gun's nest: lying in the open there it shot
+			// nothing - no APC gunner, no nest past 30 m - the review)
+			if (!OldTactics() && !cloaked && !s_bot.cloakEscape && energy < 40.0f && toCover > 8.0f && Now() - s_bot.hitAt < 2.0f
+				&& Now() - s_bot.heavyHitAt > 20.0f && !HeavyOnIt(pEnemy))
+			{
+				Event("its cover %.0f m off under fire, no armor: fights back from where it is", toCover);
+				s_bot.haveCover = false;
+				s_bot.coverAskAt = Now() + 4.0f;
 				s_bot.retreatSince = min(s_bot.retreatSince, Now() - 4.0f);
 				return true;
 			}
@@ -3219,8 +4267,11 @@ namespace
 				// armor again: it heals faster in it; SuitStep ends the cloak)
 				if (s_bot.coverReachedAt < 0.0f)
 					s_bot.coverReachedAt = Now();
-				const bool lying = s_bot.coverProne || Now() < s_bot.proneUntil;
-				s_ctl.crouch = !lying;
+				// (up for 2 s shooting back at one who hits it there, then down at
+				// least 1.2 s: not up and down with each frame's eye, the review)
+				const bool poppedUp = !OldTactics() && Now() < s_bot.popUpUntil && health > 0.4f;
+				const bool lying = !poppedUp && (s_bot.coverProne || Now() < s_bot.proneUntil);
+				s_ctl.crouch = !lying && !poppedUp;
 				s_ctl.prone = lying;
 				LookAt(eye, enemyAim, 3.0f);
 				s_bot.doing.Format("in cover, recovering (health %d%s)", pMe->GetHealth(), lying ? ", lying down" : "");
@@ -3234,6 +4285,29 @@ namespace
 				{
 					FightStep(pMe, eye, pEnemy);
 					s_bot.doing.Format("in cover, recovering, shooting %s (health %d)", pEnemy->GetEntity()->GetName(), pMe->GetHealth());
+				}
+				// (hit down there by one it sees standing up, not outgunned: up and
+				// shoots back - it lay there 15 s and took 47 hits, the user's game)
+				else if (!OldTactics() && Now() - s_bot.hitAt < 1.5f && health > 0.4f && Now() - s_bot.coverReachedAt > 0.7f
+					&& s_bot.hitAt > s_bot.coverReachedAt + 0.5f && !(pSuit && pSuit->GetMode() == NANOMODE_CLOAK) && Now() - s_bot.heavyHitAt > 20.0f
+					&& Now() - s_bot.popUpUntil > 1.2f)
+				{
+					// (hit after it got down there; outgunned by all who shot it in
+					// the 3 s that sent it down, not only the last one's 1.5 s: it
+					// stood up in front of the three that made it fall back, the
+					// review)
+					const SFire fire = FireOn(pMe, eye, 3.0f, health, energy);
+					if (fire.pSeen && !fire.outgunned)
+					{
+						s_ctl.crouch = false;
+						s_ctl.prone = false;
+						s_bot.proneUntil = 0.0f;
+						s_bot.popUpUntil = Now() + 2.0f;
+						FightStep(pMe, eye, fire.pSeen);
+						TellFightsBack(fire, health, energy, "staying down where it is hit");
+						s_bot.doing.Format("up in its cover, shooting %s who hits it there (health %d)", fire.pSeen->GetEntity()->GetName(), pMe->GetHealth());
+						return true;
+					}
 				}
 				// no cover from those shooting at it there: lying down, if that
 				// hides it, else another cover. Only once it is down there (on
@@ -3252,6 +4326,18 @@ namespace
 				}
 				// (down there: a head still on its way down is not lying yet)
 				const bool settled = Now() - s_bot.coverReachedAt > 0.7f && eyeUp < (lying ? 0.7f : 1.3f);
+				// (hit there twice by one its rays say cannot see it: it stops
+				// nothing of his. Behind the warehouse's railing it sat 11 s and
+				// took 25 hits, the user's game of 2026-10-26)
+				if (settled && s_shotThrough >= 2 && Now() - s_shotThroughAt < 1.5f)
+				{
+					Event("shot in cover %d times by one its rays say cannot see it: no cover from his rounds, another one", s_shotThrough);
+					BadCover(s_bot.cover, true);
+					s_shotThrough = 0;
+					s_bot.haveCover = false;
+					s_bot.coverAskAt = 0.0f;
+					return true;
+				}
 				if (settled && Now() - s_bot.hitAt < 1.5f)
 				{
 					std::vector<IActor*> shooters;
@@ -3273,6 +4359,7 @@ namespace
 						}
 						else
 						{
+							BadCover(s_bot.cover, true);
 							s_bot.haveCover = false;
 							s_bot.coverAskAt = 0.0f;
 							Event("shot in cover by %s: another one", shooters[0]->GetEntity()->GetName());
@@ -3288,7 +4375,112 @@ namespace
 		// host 285 m off, the user's game of 2026-10-21)
 		const bool ranEnough = Dist2D(pos, s_bot.retreatFrom) > 8.0f || Now() - s_bot.retreatSince > 3.5f
 			|| (s_tetherRadius > 0.0f && Dist2D(pos, s_tether) > max(s_tetherRadius, Dist2D(s_bot.retreatFrom, s_tether) + 1.0f));
-		if ((underFire || seen) && ranEnough)
+		// (not down by a vehicle shot half to pieces: away from it first - its
+		// cover by one given up, it lay down right there; out of their sight
+		// too: behind the car it neither saw them nor was hit, and crouched by
+		// it while they shot it, the review. Away from all of them within
+		// 8.5 m - between two it went to and fro; out of their sight crouched,
+		// not sprinting, and only while the next step still hides it - it
+		// walked out into their sight; held to a downed teammate it keeps to
+		// him, as falling back; the review)
+		IVehicle* pWreckHere = 0;
+		Vec3 fromWrecks(ZERO);
+		{
+			float nearest = 100.0f;
+			IVehicleIteratorPtr pVs = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
+			while (IVehicle* pV = pVs->Next())
+				if (WreckBy(pV, pos, 8.5f, 0.5f))
+				{
+					Vec3 off = pos - pV->GetEntity()->GetWorldPos();
+					off.z = 0.0f;
+					const float len = max(off.GetLength(), 0.5f);
+					fromWrecks += off / (len * len);
+					if (len < nearest)
+					{
+						nearest = len;
+						pWreckHere = pV;
+					}
+				}
+		}
+		bool wreckStep = false;
+		const bool exposed = underFire || seen;
+		if (pWreckHere)
+		{
+			// (between two as far: sideways)
+			if (fromWrecks.GetLength() < 0.02f)
+			{
+				const Vec3 off = pos - pWreckHere->GetEntity()->GetWorldPos();
+				fromWrecks = Vec3(-off.y, off.x, 0.0f);
+			}
+			fromWrecks.NormalizeSafe(Vec3(0, 1, 0));
+			if (s_tetherRadius > 0.0f)
+			{
+				Vec3 toBody = s_tether - pos;
+				toBody.z = 0;
+				if (toBody.GetLength() > s_tetherRadius * 0.6f)
+					fromWrecks = (fromWrecks + toBody.GetNormalizedSafe(fromWrecks)).GetNormalizedSafe(fromWrecks);
+			}
+			// (the step it takes: round what is in the way, tested so - the way
+			// wanted was hidden, the one round a wall not, the review)
+			fromWrecks = Steer(pMe, pos, fromWrecks);
+			wreckStep = exposed;
+			if (!exposed)
+			{
+				std::vector<IActor*> from;
+				RecentShooters(8.0f, from);
+				from.push_back(pEnemy);
+				wreckStep = HiddenFrom(pMe, pos + fromWrecks, 1.0f, from);
+			}
+		}
+		if (wreckStep)
+		{
+			s_ctl.moveDir = fromWrecks;
+			s_ctl.sprint = exposed && !engage;
+			s_ctl.crouch = !exposed;
+			if (!engage)
+				LookAt(eye, enemyAim, 3.0f);
+			s_bot.doing.Format("away from %s, shot half to pieces (health %d)", pWreckHere->GetEntity()->GetName(), pMe->GetHealth());
+			static float s_wreckToldAt = -100.0f;
+			if (Now() - s_wreckToldAt > 10.0f)
+			{
+				s_wreckToldAt = Now();
+				Event("by %s, shot half to pieces (%.2f), %s: away from it", pWreckHere->GetEntity()->GetName(), DamageOf(pWreckHere),
+					exposed ? "under fire" : "out of their sight");
+			}
+		}
+		else if ((underFire || seen) && ranEnough && !OldTactics() && health >= 0.35f && !HeavyOnIt(pEnemy) && Now() - s_bot.heavyHitAt > 20.0f
+			&& (Now() < s_bot.upUntil || Visible(pMe, Vec3(pos.x, pos.y, pos.z + 1.0f), pEnemy->GetEntity(), enemyAim)
+				|| Visible(pMe, Vec3(pos.x, pos.y, pos.z + 1.6f), pEnemy->GetEntity(), enemyAim)))
+		{
+			// (lying its eyes were 0.5 m up: it saw nobody and shot nobody, in the
+			// road with soldiers 6-17 m off, the user's game of 2026-11-03. He
+			// ducks behind his crate a moment: it stays up, ready for his next
+			// peek - down and up with each of them, the review)
+			const bool sees10 = Visible(pMe, Vec3(pos.x, pos.y, pos.z + 1.0f), pEnemy->GetEntity(), enemyAim);
+			const bool sees16 = !sees10 && Visible(pMe, Vec3(pos.x, pos.y, pos.z + 1.6f), pEnemy->GetEntity(), enemyAim);
+			if (sees10 || sees16)
+			{
+				s_bot.upUntil = Now() + 3.0f;
+				s_bot.upCrouched = sees10;
+			}
+			const bool crouchSees = s_bot.upCrouched;
+			s_ctl.moveDir.zero();
+			s_ctl.sprint = false;
+			s_ctl.crouch = crouchSees;
+			s_ctl.prone = false;
+			s_bot.proneUntil = 0.0f;
+			// (engage: Survive's FightStep ran already this think)
+			if (!engage)
+				FightStep(pMe, eye, pEnemy);
+			static float s_crouchToldAt = -100.0f;
+			if (Now() - s_crouchToldAt > 10.0f)
+			{
+				s_crouchToldAt = Now();
+				Event("no cover close by: %s, shooting back at %s (%.0f m)", crouchSees ? "crouched" : "standing", pEnemy->GetEntity()->GetName(), enemyDist);
+			}
+			s_bot.doing.Format("no cover close by: %s, shooting back (health %d)", crouchSees ? "crouched" : "standing", pMe->GetHealth());
+		}
+		else if ((underFire || seen) && ranEnough)
 		{
 			s_ctl.moveDir.zero();
 			s_ctl.sprint = false;
@@ -3498,8 +4690,13 @@ namespace
 		}
 		if (mode == NANOMODE_CLOAK)
 			s_bot.cloakSeconds += gEnv->pTimer->GetFrameTime();
+		const bool boarding = !pMe->GetLinkedVehicle() && now - s_boardingAt < 1.0f;
 		if (pMe->GetLinkedVehicle())
 			why = "in a vehicle";
+		else if (boarding)
+			why = "getting into a vehicle";
+		else if (s_heavy.phase != 0 && s_heavy.phase != 1 && s_heavy.phase != 11 && s_heavy.phase != 14)
+			why = "the LAW or C4 in use";
 		else if (s_bot.strengthJumpAt >= 0.0f && now - s_bot.strengthJumpAt < 2.5f && energy >= 50.0f && !threatened)
 		{
 			want = NANOMODE_STRENGTH;
@@ -3520,7 +4717,7 @@ namespace
 			want = NANOMODE_SPEED;
 			why = "to a downed teammate";
 		}
-		else if (!inFight && pLeader && (s_bot.order == eO_Free || s_bot.order == eO_Follow) && pLeader->GetHealth() > 0
+		else if (!inFight && pLeader && (s_bot.order == eO_Free || s_bot.order == eO_Follow) && pLeader->GetHealth() > 0 && s_heavy.phase == 0 && !s_chase
 			&& Dist2D(pLeader->GetEntity()->GetWorldPos(), pos) > (mode == NANOMODE_SPEED ? 12.0f : 30.0f) && energy > (mode == NANOMODE_SPEED ? 50.0f : 120.0f))
 		{
 			want = NANOMODE_SPEED;
@@ -3543,7 +4740,7 @@ namespace
 		}
 		// (not to and fro: a while between switches, but armor at once when
 		// shot at)
-		if (now < s_switchAt && !(want == NANOMODE_DEFENSE && threatened) && !(want == NANOMODE_STRENGTH && now < s_bot.meleeWantUntil))
+		if (now < s_switchAt && !(want == NANOMODE_DEFENSE && (threatened || boarding || pMe->GetLinkedVehicle())) && !(want == NANOMODE_STRENGTH && now < s_bot.meleeWantUntil))
 			return;
 		// (leaving the cloak itself, at 21: that escape is over, one cloak)
 		if (mode == NANOMODE_CLOAK && want != NANOMODE_CLOAK && want != NANOMODE_STRENGTH)
@@ -3584,6 +4781,80 @@ namespace
 		}
 	}
 
+	// a thin upright thing right ahead (a fence, a closed gate, a wall) low enough
+	// to jump over, the ground going on behind it about as high, the air over it
+	// free. (Static only: not what moves when it is jumped at. A strength jump
+	// lifts the feet 3.1-3.5 m on flat ground, not 4.7; the far side no lower than
+	// half a metre: a fall from over a fence and a drop beyond hurts)
+	bool FenceAhead(CPlayer* pMe, const Vec3& pos, const Vec3& dir, float& height, float& thick, float& faceDist, Vec3& across, Vec3& face)
+	{
+		IPhysicalEntity* pSkip = pMe->GetEntity()->GetPhysics();
+		ray_hit low, high;
+		if (!gEnv->pPhysicalWorld->RayWorldIntersection(pos + Vec3(0, 0, 0.6f), dir * 1.2f, ent_static, WALK_GEOM, &low, 1, &pSkip, pSkip ? 1 : 0)
+			|| !gEnv->pPhysicalWorld->RayWorldIntersection(pos + Vec3(0, 0, 1.15f), dir * 1.2f, ent_static, WALK_GEOM, &high, 1, &pSkip, pSkip ? 1 : 0))
+			return false;
+		if (fabsf(low.n.z) > 0.5f || fabsf(high.n.z) > 0.5f)
+			return false;
+		across = -low.n;
+		across.z = 0.0f;
+		if (across.GetLength() < 0.1f)
+			return false;
+		across.Normalize();
+		face = low.pt;
+		const int ents = ent_static | ent_terrain;
+		// its top, how thick it is: rays down just behind its face, from under
+		// what may span it overhead
+		float top = -1.0f, through = -1.0f;
+		for (float off = 0.02f; off <= 0.8f; off += 0.15f)
+		{
+			const Vec3 at = face + across * off;
+			ray_hit down;
+			if (!gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(at.x, at.y, pos.z + 4.2f), Vec3(0, 0, -5.0f), ents, WALK_GEOM, &down, 1, &pSkip, pSkip ? 1 : 0))
+				continue;
+			const float h = down.pt.z - pos.z;
+			if (h <= 0.9f)
+			{
+				through = off;
+				break;
+			}
+			top = max(top, h);
+		}
+		if (through < 0.0f || top < 1.1f || top > 3.3f)
+			return false;
+		// the ground behind it, all along where it comes down (the body lands about
+		// 2 m past: a strip along a quay, a terrace would have it off the edge)
+		for (float past = 0.6f; past <= 2.5f; past += 0.6f)
+		{
+			const Vec3 beyond = face + across * (through + past);
+			ray_hit floor;
+			if (!gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(beyond.x, beyond.y, pos.z + 2.0f), Vec3(0, 0, -3.0f), ents, WALK_GEOM, &floor, 1, &pSkip, pSkip ? 1 : 0))
+				return false;
+			if (fabsf(floor.pt.z - pos.z) > 0.5f)
+				return false;
+			const float water = gEnv->p3DEngine->GetWaterLevel(&floor.pt);
+			if (water > WATER_LEVEL_UNKNOWN && water > floor.pt.z + 0.3f)
+				return false;
+		}
+		// the air over it and over its own head
+		ray_hit air;
+		const Vec3 overTop = face + across * 0.02f;
+		if (gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(overTop.x, overTop.y, pos.z + top + 0.05f), Vec3(0, 0, 1.6f), ents, WALK_GEOM, &air, 1, &pSkip, pSkip ? 1 : 0))
+			return false;
+		if (!HeadRoom(pMe, pos, top + 0.3f))
+			return false;
+		// (and the way over it, the height the body goes through: a door under a
+		// lintel in a wall taller than the rays down start from looks just like it,
+		// the review)
+		const float wayOver = low.dist + through + 0.5f;
+		if (gEnv->pPhysicalWorld->RayWorldIntersection(pos + Vec3(0, 0, top + 0.3f), across * wayOver, ents, WALK_GEOM, &air, 1, &pSkip, pSkip ? 1 : 0)
+			|| gEnv->pPhysicalWorld->RayWorldIntersection(pos + Vec3(0, 0, top + 1.9f), across * wayOver, ents, WALK_GEOM, &air, 1, &pSkip, pSkip ? 1 : 0))
+			return false;
+		height = top;
+		thick = through;
+		faceDist = low.dist;
+		return true;
+	}
+
 	// something to jump up onto right ahead, too high to step onto, low
 	// enough for a strength jump, room to stand on it: how high (0: none)
 	float LedgeAhead(CPlayer* pMe, const Vec3& pos, const Vec3& dir, bool* pTerrain)
@@ -3597,11 +4868,25 @@ namespace
 		// times, at the top of the bank by the bridge, 2026-10-23)
 		if (hit.n.z > 0.77f)
 			return 0.0f;
+		// (a vehicle is no ledge: walking up to the host seated in a car it
+		// took the car's top for one and switched the suit to strength for
+		// the jump, then got in that way; a jump at a boat pushes it - the
+		// user's game of 2026-10-25)
+		IVehicleSystem* pVehicles = g_pGame->GetIGameFramework()->GetIVehicleSystem();
+		auto vehicleHit = [pVehicles](const ray_hit& h) -> bool
+		{
+			IEntity* pHit = h.pCollider ? gEnv->pEntitySystem->GetEntityFromPhysics(h.pCollider) : 0;
+			return pHit && pVehicles && pVehicles->GetVehicle(pHit->GetId());
+		};
+		if (vehicleHit(hit))
+			return 0.0f;
 		if (pTerrain)
 			*pTerrain = hit.bTerrain != 0;
 		const Vec3 over = pos + dir * (hit.dist + 0.6f);
 		ray_hit top;
 		if (!gEnv->pPhysicalWorld->RayWorldIntersection(over + Vec3(0, 0, 3.6f), Vec3(0, 0, -3.6f), ents, WALK_GEOM, &top, 1, &pSkip, pSkip ? 1 : 0))
+			return 0.0f;
+		if (vehicleHit(top))
 			return 0.0f;
 		const float h = top.pt.z - pos.z;
 		if (h < 0.9f || h > 2.8f)
@@ -3662,12 +4947,24 @@ namespace
 			to.NormalizeSafe(Vec3(0, 1, 0));
 			Vec3 side(to.y * s_bot.dodgeSide, -to.x * s_bot.dodgeSide, 0);
 			CPlayer* pMe = LocalPlayer();
-			if (pMe && !ClearWay(pMe, pos, pos + side * 2.0f))
+			// (nor a drop that side: up on a roof a step aside was the way down)
+			auto sideFree = [&](const Vec3& s) -> bool
+			{
+				if (!ClearWay(pMe, pos, pos + s * 2.0f))
+					return false;
+				IPhysicalEntity* pPhys = pMe->GetEntity()->GetPhysics();
+				if (pos.z - gEnv->p3DEngine->GetTerrainElevation(pos.x, pos.y) < 1.0f)
+					return true;
+				ray_hit ground;
+				return gEnv->pPhysicalWorld->RayWorldIntersection(pos + s * 2.0f + Vec3(0, 0, 1.0f), Vec3(0, 0, -1.7f), ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid,
+					WALK_GEOM, &ground, 1, &pPhys, pPhys ? 1 : 0) > 0;
+			};
+			if (pMe && !sideFree(side))
 			{
 				// a wall that side: the other one, or down low
 				side = -side;
 				s_bot.dodgeSide = -s_bot.dodgeSide;
-				if (!ClearWay(pMe, pos, pos + side * 2.0f))
+				if (!sideFree(side))
 				{
 					s_bot.dodgeSide = 0.0f;
 					s_ctl.crouch = !crouchHides;
@@ -3684,8 +4981,12 @@ namespace
 	// no shots into a wall, a crate, a fence, a teammate
 	// (aim: the point FightStep shoots at, his head when it sees it; the line
 	// to his chest ran into a mounted gun's body while the head was free)
-	bool LineOfFire(CPlayer* pMe, const Vec3& eye, IActor* pEnemy, const Vec3& aim)
+	// (pOffAim: set when nothing is between them but the look passes him by -
+	// not a wall: turning to him, no "no line of fire" for that)
+	bool LineOfFire(CPlayer* pMe, const Vec3& eye, IActor* pEnemy, const Vec3& aim, bool* pOffAim = 0)
 	{
+		if (pOffAim)
+			*pOffAim = false;
 		IPhysicalEntity* skip[2];
 		int n = 0;
 		if (IPhysicalEntity* p = pMe->GetEntity()->GetPhysics())
@@ -3695,8 +4996,29 @@ namespace
 				skip[n++] = p;
 		const Vec3 look = pMe->GetViewRotation().GetColumn1();
 		const float range = aim.GetDistance(eye) + 2.0f;
+		// (what its rounds fly through is no wall: a railing, a canvas; a
+		// grate its eyes see through stops them)
 		ray_hit hit;
-		if (!FirstBlock(eye, look * range, ent_all, skip, n, hit))
+		// (how far the aim point is off the look line)
+		const float aimOff = (aim - eye).Cross(look.GetNormalizedSafe(Vec3(0, 1, 0))).GetLength();
+		const bool eyeHit = FirstBlock(eye, look * range, ent_all, skip, n, hit, eT_Shoot);
+		// nothing between them: the look's first block is past him (the ground
+		// behind him, or nothing at all) while it passes him by a little. No
+		// wall: the shot once the look is close to him, else it is still
+		// turning to him. The look went 0.5-1 m by a strafing soldier's head
+		// to the grass behind him: "the line of fire blocked 24.5 m off (of
+		// 23)", and after 2 s of that it left the one soldier shooting it for
+		// 8 s, 183 frames of a minute held - the duel test of 2026-11-04. On
+		// foot only (one at a vehicle's gun: the line must reach him himself);
+		// a teammate behind him: no shot
+		bool pastHim = false;
+		if (!pEnemy->GetLinkedVehicle() && !MountedGunOf(pEnemy) && (!eyeHit || (!HitIs(hit, pEnemy->GetEntity()) && hit.dist > aim.GetDistance(eye) - 0.3f)))
+		{
+			IEntity* pPast = eyeHit && hit.pCollider ? gEnv->pEntitySystem->GetEntityFromPhysics(hit.pCollider) : 0;
+			IActor* pPastActor = pPast ? g_pGame->GetIGameFramework()->GetIActorSystem()->GetActor(pPast->GetId()) : 0;
+			pastHim = !(pPastActor && pPastActor != pEnemy && !Hostile(pPastActor));
+		}
+		if (!eyeHit && !pastHim)
 			return false;    // aimed at nothing (the enemy is not where it aims)
 		IPhysicalEntity* pEnemyPhys = pEnemy->GetEntity()->GetPhysics();
 		// where the bullet leaves (the gun, lower than the eyes): its line
@@ -3713,7 +5035,7 @@ namespace
 				const Vec3 toAim = aim - muzzle;
 				ray_hit gunHit;
 				if (muzzle.GetDistance(eye) < 2.0f && toAim.GetLengthSquared() > 1.0f
-					&& FirstBlock(muzzle, toAim, ent_all, skip, n, gunHit) && !HitIs(gunHit, pEnemy->GetEntity())
+					&& FirstBlock(muzzle, toAim, ent_all, skip, n, gunHit, eT_Shoot) && !HitIs(gunHit, pEnemy->GetEntity())
 					&& gunHit.dist < toAim.GetLength() - 0.8f)
 				{
 					IEntity* pGunHit = gunHit.pCollider ? gEnv->pEntitySystem->GetEntityFromPhysics(gunHit.pCollider) : 0;
@@ -3725,13 +5047,30 @@ namespace
 						if (pGunTrace && pGunTrace->GetIVal() && Now() - s_gunToldAt > 1.0f)
 						{
 							s_gunToldAt = Now();
-							CryLogAlways("[CoopAgent] the gun's line at %s blocked %.1f m off (of %.0f) by %s; the gun %.2f m below the eyes", pEnemy->GetEntity()->GetName(),
-								gunHit.dist, toAim.GetLength(), pGunHit ? pGunHit->GetName() : "something static", eye.z - muzzle.z);
+							CryLogAlways("[CoopAgent] the gun's line at %s blocked %.1f m off (of %.0f) by %s (%s); the gun %.2f m below the eyes", pEnemy->GetEntity()->GetName(),
+								gunHit.dist, toAim.GetLength(), pGunHit ? pGunHit->GetName() : "something static", SurfaceName(gunHit.surface_idx), eye.z - muzzle.z);
 						}
 						return false;
 					}
 				}
 			}
+		}
+		if (pastHim)
+		{
+			// (his head or chest within 0.6 m of the look: the shot)
+			if (aimOff < 0.6f)
+				return true;
+			if (pOffAim)
+				*pOffAim = true;
+			static ICVar* pAimTrace = gEnv->pConsole->GetCVar("coop_test_shottrace");
+			static float s_aimToldAt = 0.0f;
+			if (pAimTrace && pAimTrace->GetIVal() && Now() >= s_aimToldAt)
+			{
+				s_aimToldAt = Now() + 1.0f;
+				CryLogAlways("[CoopAgent] at %s: nothing between them, the look %.2f m off him (its first block %s): still turning to him", pEnemy->GetEntity()->GetName(), aimOff,
+					eyeHit ? string().Format("%.1f m off, he %.1f m", hit.dist, aim.GetDistance(eye)).c_str() : "none");
+			}
+			return false;
 		}
 		// (a vehicle shot to pieces close by in the line: never. It shot the
 		// burning jeep 4 m from it, the jeep blew up and took it down, the
@@ -3739,7 +5078,7 @@ namespace
 		{
 			IEntity* pFirst = hit.pCollider ? gEnv->pEntitySystem->GetEntityFromPhysics(hit.pCollider) : 0;
 			IVehicle* pWreck = pFirst ? g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle(pFirst->GetId()) : 0;
-			if (pWreck && pWreck != pEnemy->GetLinkedVehicle() && !pWreck->IsDestroyed() && pWreck->GetDamageRatio() > 0.25f
+			if (pWreck && pWreck != pEnemy->GetLinkedVehicle() && !Wrecked(pWreck) && DamageOf(pWreck) > 0.25f
 				&& pWreck->GetEntity()->GetWorldPos().GetDistance(eye) < 15.0f)
 				return false;
 		}
@@ -3778,8 +5117,10 @@ namespace
 		if (pShotTrace && pShotTrace->GetIVal() && Now() >= s_footBlockLogAt)
 		{
 			s_footBlockLogAt = Now() + 1.0f;
-			CryLogAlways("[CoopAgent] on foot at %s, the line of fire blocked %.1f m off (of %.0f) by %s", pEnemy->GetEntity()->GetName(), hit.dist,
-				aim.GetDistance(eye), pHit ? pHit->GetName() : hit.pCollider && hit.pCollider->GetType() == PE_STATIC ? "something static" : "terrain or nothing known");
+			CryLogAlways("[CoopAgent] on foot at %s, the line of fire blocked %.1f m off (of %.0f) by %s (%s), %.2f m from the aim point, the aim point %.2f m off the look line",
+				pEnemy->GetEntity()->GetName(), hit.dist, aim.GetDistance(eye),
+				pHit ? pHit->GetName() : hit.pCollider && hit.pCollider->GetType() == PE_STATIC ? "something static" : "terrain or nothing known",
+				SurfaceName(hit.surface_idx), hit.pt.GetDistance(aim), aimOff);
 		}
 		return false;
 	}
@@ -3790,6 +5131,32 @@ namespace
 	{
 		if (!s_bot.haveCover)
 			return false;
+		if (IVehicle* pWreck = CoverByWreck())
+		{
+			Event("its cover is by %s, shot half to pieces (%.2f): another one", pWreck->GetEntity()->GetName(), DamageOf(pWreck));
+			s_bot.haveCover = false;
+			s_bot.coverAskAt = Now() + 1.0f;
+			return false;
+		}
+		// (no nearer to it for 5 s: another one. It went to and fro at the side
+		// of the car it was to hide in for 20 s, the cover's life; the user's
+		// game of 2026-10-26)
+		{
+			const float toCover = CoverLeft(pos);
+			if (toCover < s_bot.coverBest - 0.3f || toCover <= 0.0f)
+			{
+				s_bot.coverBest = toCover;
+				s_bot.coverBestAt = Now();
+			}
+			else if (Now() - s_bot.coverBestAt > 5.0f)
+			{
+				Event("cannot get to its cover (%.0f m, no nearer for 5 s): another one", toCover);
+				BadCover(s_bot.cover);
+				s_bot.haveCover = false;
+				s_bot.coverAskAt = Now() + 1.0f;
+				return false;
+			}
+		}
 		// (cloaked it walks: a sprint took the energy in two seconds)
 		if (!MoveTo(pMe, s_bot.cover, 0.8f, Dist2D(s_bot.cover, pos) > 4.0f && !s_bot.cloakEscape, false, ""))
 		{
@@ -3868,6 +5235,7 @@ namespace
 				}
 				else
 					Event("shot in cover: another one");
+				BadCover(s_bot.cover, true);
 			}
 			const float down = now - s_bot.peekSince;
 			if (down > 1.2f + cry_frand() * 0.6f && (now - s_bot.hitAt > 1.5f || down > 6.0f) && now > s_bot.reloadAt && !lowClip)
@@ -3892,6 +5260,47 @@ namespace
 		s_bot.doing.Format("in cover (%s), fighting %s", s_bot.peekUp ? (s_ctl.lean ? (s_ctl.lean < 0 ? "leaning out left" : "leaning out right") : "up") : "down",
 			pEnemy->GetEntity()->GetName());
 		return true;
+	}
+
+	// the player's own vehicle the level seats him in with a story soldier at
+	// its gun: the companion's seat in the coop (the user's wish, 2026-10-26: in
+	// the tank he sat with a soldier and the companion ran after them). A table,
+	// not a rule: other friendly crews are in the story's way, Strickland's
+	// tank's gunner feeds a Logic:All. Nothing in these two levels refers to
+	// these two but their boarding (tank Vehicle:Enter 2709 and AutoDisable 2713,
+	// 2714; ascension Vehicle:Enter 114 and Enable 116). CoopGameRules.lua has the
+	// vehicles too
+	const char* CrewOf(IVehicle* pVehicle)
+	{
+		static const char* const s_crews[][2] = { { "AB1_player_start_tank", "AB1_player_start_tank_gunner" }, { "Player_VTOL", "AB1_Player_VTOL_Squad7" } };
+		const char* name = pVehicle->GetEntity()->GetName();
+		for (int i = 0; i < 2; ++i)
+			if (!strcmp(name, s_crews[i][0]))
+				return s_crews[i][1];
+		return 0;
+	}
+
+	// that vehicle's gun can be the companion's: a seat empty, or the story's
+	// soldier in one (a friend at the gun: not; it stood frozen on foot, asking
+	// for a seat there is none of, the review)
+	bool CrewSeatFor(IVehicle* pVehicle)
+	{
+		const char* crew = CrewOf(pVehicle);
+		if (!crew)
+			return false;
+		for (unsigned int i = 1; i <= pVehicle->GetSeatCount(); ++i)
+		{
+			IVehicleSeat* pSeat = pVehicle->GetSeatById((TVehicleSeatId)i);
+			if (!pSeat)
+				continue;
+			const EntityId passenger = pSeat->GetPassenger();
+			if (!passenger)
+				return true;
+			IEntity* pPassenger = gEnv->pEntitySystem->GetEntity(passenger);
+			if (pPassenger && !strcmp(pPassenger->GetName(), crew))
+				return true;
+		}
+		return false;
 	}
 
 	// how the engine updates a vehicle in this game (for the traces): a client
@@ -4216,6 +5625,16 @@ namespace
 				clear = HitIs(hit, pEnemy->GetEntity()) || (hit.pt.GetDistance(aim) < 1.0f && !MountedGunOf(pEnemy));
 				if (IVehicle* pTheirs = pEnemy->GetLinkedVehicle())
 					clear = clear || hit.pCollider == pTheirs->GetEntity()->GetPhysics();
+				// (the ground behind him, the ray goes 2 m past: no block; the
+				// ground before him: a hill, at once another enemy - the user's
+				// game of 2026-10-25, a minute of bursts into the hill)
+				const float aimDist = aim.GetDistance(eye);
+				clear = clear || hit.dist >= aimDist - 0.5f;
+				if (!clear && hit.bTerrain && hit.dist < aimDist - 3.0f)
+				{
+					s_noLineUntil[enemy] = Now() + 8.0f;
+					Event("%s is behind the ground from %s's gun: another enemy", pEnemy->GetEntity()->GetName(), pVehicle->GetEntity()->GetName());
+				}
 				// testing (coop_test_shottrace 1): what is in the line of fire
 				static float s_blockAt = 0.0f;
 				static ICVar* pShotTrace = gEnv->pConsole->GetCVar("coop_test_shottrace");
@@ -4323,8 +5742,14 @@ namespace
 
 	// one step of a fight with an enemy: turn to it, the weapon ready, fire
 	// in bursts when on target, seen, and nothing else in the line of fire
+	// the one FightStep aimed at last, and when (the hit marker is his)
+	EntityId s_aimedAt = 0;
+	float s_aimedAtTime = -100.0f;
+
 	void FightStep(CPlayer* pMe, const Vec3& eye, IActor* pEnemy)
 	{
+		s_aimedAt = pEnemy->GetEntityId();
+		s_aimedAtTime = Now();
 		Vec3 aim = AimPoint(pEnemy->GetEntity());
 		// the head, when it sees it, within 35 m or in the sights (no spread
 		// there): a body hit takes 52-60 of a soldier's 180, a head hit kills
@@ -4376,6 +5801,9 @@ namespace
 		if (smallFar)
 			s_bot.smallFarAt = Now();
 		LookAt(eye, aim, 5.0f);
+		s_ctl.lookAim = true;
+		if (seen)
+			s_walk.aimSeenAt = Now();
 		float yaw, pitch;
 		ViewAngles(pMe, yaw, pitch);
 		const float off = fabsf(Wrap(s_ctl.yaw - yaw)) + fabsf(s_ctl.pitch - pitch);
@@ -4383,6 +5811,9 @@ namespace
 		IWeapon* pWeapon = CurrentWeapon(pMe, &clip, &reserve);
 		IItem* pCurrent = pMe->GetCurrentItem();
 		const bool fightsWithIt = pWeapon && pCurrent && WeaponRank(pCurrent->GetEntity()->GetClass()->GetName()) > 0;
+		// (the line of fire once, when it would shoot: aimed, seen, a round in)
+		bool offAim = false;
+		const bool lineFree = !(seen && off < 0.06f && clip != 0) || LineOfFire(pMe, eye, pEnemy, aim, &offAim);
 		if (!fightsWithIt)
 		{
 			// fists, nothing, a tool: the best weapon it has
@@ -4442,7 +5873,13 @@ namespace
 			Fire(pMe, false);
 			++s_bot.turning;
 		}
-		else if (seen && off < 0.06f && clip != 0 && !LineOfFire(pMe, eye, pEnemy, aim))
+		else if (!lineFree && offAim)
+		{
+			// nothing between them, the look still a little off him: turning
+			Fire(pMe, false);
+			++s_bot.turning;
+		}
+		else if (!lineFree)
 		{
 			// something else in the way (a wall, a crate, a fence): no shot;
 			// for 2 s: another enemy (or none: then it does what it would
@@ -5017,11 +6454,2782 @@ namespace
 		return false;
 	}
 
+	// ------------------------------------------------------------------
+	// the LAW and C4 against vehicles: the enemy's (a crew of theirs in it)
+	// and those an objective wants destroyed (Harbor's AA guns). It carried
+	// both from the host's loadout and never used them: it lay pinned by a
+	// boat's gunner, "no line of fire at AAA1_pilot" by the AA gun the host
+	// then blew up with C4 (the user's games of 2026-10-25). Never with one
+	// of its own close to where it goes off: it waits and asks him to step
+	// away
+
+	const float LAW_NEAR = 15.0f;       // the rocket goes off at least that far from it (its blast 8 m, a vehicle's 10 m)
+	const float C4_AWAY = 17.0f;        // set off from at least that far from its charges (theirs 12 m, the vehicle's blast 10 m)
+	const float C4_LEAST = 14.0f;       // never closer than that to one of them
+	const float LAW_FRIEND = 12.0f;     // nobody of its own that close to where a rocket goes off
+	const float C4_FRIEND = 15.0f;      // nor to a charge
+	const float FALL_FRIEND = 22.0f;    // nor under a flying one, that far round (it comes down where it falls)
+	const float HEAVY_LEASH = 100.0f;   // vehicles within that of the one it follows; a job ends 110 m from him
+
+	IEntityClass* ClassNamed(const char* name)
+	{
+		return gEnv->pEntitySystem->GetClassRegistry()->FindClass(name);
+	}
+
+	IItem* ItemOf(CPlayer* pMe, const char* cls)
+	{
+		IInventory* pInventory = pMe->GetInventory();
+		IEntityClass* pClass = ClassNamed(cls);
+		const EntityId id = pInventory && pClass ? pInventory->GetItemByClass(pClass) : 0;
+		return id ? g_pGame->GetIGameFramework()->GetIItemSystem()->GetItem(id) : 0;
+	}
+
+	IFireMode* FireModeOf(IItem* pItem)
+	{
+		IWeapon* pWeapon = pItem ? pItem->GetIWeapon() : 0;
+		return pWeapon ? pWeapon->GetFireMode(pWeapon->GetCurrentFireMode()) : 0;
+	}
+
+	// the rockets in its LAW (one LAW at a time: an empty one drops by itself)
+	int Rockets(CPlayer* pMe)
+	{
+		IFireMode* pMode = FireModeOf(ItemOf(pMe, "LAW"));
+		return pMode ? pMode->GetAmmoCount() : 0;
+	}
+
+	// its C4 charges
+	int Charges(CPlayer* pMe)
+	{
+		IInventory* pInventory = pMe->GetInventory();
+		IEntityClass* pAmmo = ClassNamed("c4explosive");
+		return pInventory && pAmmo && ItemOf(pMe, "C4") ? pInventory->GetAmmoCount(pAmmo) : 0;
+	}
+
+	// rockets that destroy one (hits on the hull, from the vehicles' damage
+	// multipliers and the user's games: one for a jeep, a truck, a boat, an
+	// AA gun, two for the helicopter), and whether a charge is planted on it
+	// by hand (not on boats, not on what flies)
+	struct SHeavyKind { const char* cls; int rockets; bool c4; };
+	const SHeavyKind* HeavyKind(IVehicle* pVehicle)
+	{
+		static const SHeavyKind s_kinds[] = {
+			{ "Asian_ltv", 1, true }, { "Asian_truck", 1, true }, { "US_smallboat", 1, false }, { "Civ_speedboat", 1, false },
+			{ "Asian_aaa", 1, true }, { "Asian_helicopter", 2, false }, { "US_apc", 2, true }, { "Asian_apc", 2, true },
+			{ "Asian_tank", 3, true }, { "Asian_patrolboat", 3, false },
+		};
+		static const SHeavyKind s_other = { "", 2, true };
+		const char* cls = pVehicle->GetEntity()->GetClass()->GetName();
+		for (size_t i = 0; i < sizeof(s_kinds) / sizeof(s_kinds[0]); ++i)
+			if (!stricmp(cls, s_kinds[i].cls))
+				return &s_kinds[i];
+		return &s_other;
+	}
+
+	// its own rockets that went off at a vehicle, and its blasts lately
+	// (OnExplosion): a client never learns a vehicle's damage ("the rocket
+	// did not damage AAA_2 (0%)" while the host's game had it destroyed)
+	std::map<EntityId, int> s_rocketsIn;
+	struct SOwnBlast { Vec3 pos; float at; };
+	std::deque<SOwnBlast> s_ownBlasts;
+
+	// the rockets still to go into it
+	int RocketsFor(IVehicle* pVehicle)
+	{
+		std::map<EntityId, int>::const_iterator it = s_rocketsIn.find(pVehicle->GetEntityId());
+		return max(1, HeavyKind(pVehicle)->rockets - (it == s_rocketsIn.end() ? 0 : it->second));
+	}
+
+	// one of its blasts at the vehicle since then
+	bool OwnBlastAt(IVehicle* pVehicle, float since)
+	{
+		AABB box;
+		pVehicle->GetEntity()->GetWorldBounds(box);
+		if (box.IsEmpty())
+			return false;
+		box.Expand(Vec3(3.0f, 3.0f, 3.0f));
+		for (size_t i = 0; i < s_ownBlasts.size(); ++i)
+			if (s_ownBlasts[i].at >= since && box.IsContainPoint(s_ownBlasts[i].pos))
+				return true;
+		return false;
+	}
+
+	// a crew of the enemy's in it (inside a tank or an APC they are hidden:
+	// not Hostile()'s test)
+	bool CrewHostile(IVehicle* pVehicle)
+	{
+		for (TVehicleSeatId s = 1; s <= (TVehicleSeatId)pVehicle->GetSeatCount(); ++s)
+		{
+			IVehicleSeat* pSeat = pVehicle->GetSeatById(s);
+			IActor* pActor = pSeat ? ActorOf(pSeat->GetPassenger()) : 0;
+			bool hostile = false;
+			int alert = 0;
+			if (pActor && !pActor->IsPlayer() && pActor->GetHealth() > 0 && CoopAI::GetMirroredAI(pActor->GetEntityId(), hostile, alert) && hostile)
+				return true;
+		}
+		return false;
+	}
+
+	bool HasPlayer(IVehicle* pVehicle)
+	{
+		for (TVehicleSeatId s = 1; s <= (TVehicleSeatId)pVehicle->GetSeatCount(); ++s)
+		{
+			IVehicleSeat* pSeat = pVehicle->GetSeatById(s);
+			IActor* pActor = pSeat ? ActorOf(pSeat->GetPassenger()) : 0;
+			if (pActor && pActor->IsPlayer())
+				return true;
+		}
+		return false;
+	}
+
+	// the enemy's: a crew of theirs in it, or of their army's (Asian_) with
+	// none of ours in it (never one of ours: an objective's marker on the LTV
+	// or the VTOL the players are to get into)
+	bool EnemyVehicle(IVehicle* pVehicle)
+	{
+		return !HasPlayer(pVehicle) && (CrewHostile(pVehicle) || !strnicmp(pVehicle->GetEntity()->GetClass()->GetName(), "Asian_", 6));
+	}
+
+	// not driving (a charge is planted by hand)
+	bool StandsStill(IVehicle* pVehicle)
+	{
+		pe_status_dynamics dyn;
+		IPhysicalEntity* pPhys = pVehicle->GetEntity()->GetPhysics();
+		return !pPhys || !pPhys->GetStatus(&dyn) || dyn.v.GetLength() < 1.0f;
+	}
+
+	// it flies: comes down somewhere else when hit
+	bool Flies(IVehicle* pVehicle)
+	{
+		IVehicleMovement* pMovement = pVehicle->GetMovement();
+		return pMovement && pMovement->GetMovementType() == IVehicleMovement::eVMT_Air;
+	}
+
+	// an objective's words (its id without the level's name - Rescue, Tank -,
+	// its label, its text), lower case
+	string LabelWords(const char* label)
+	{
+		string s = label ? label : "";
+		s.MakeLower();
+		if (!s.empty() && s[0] == '@')
+		{
+			// "@harbor_aaa1_loc", "@tank_task_push_train": past the level's name
+			// and "task_"
+			const size_t under = s.find('_');
+			s = under == string::npos ? string() : s.substr(under + 1);
+			if (!strncmp(s.c_str(), "task_", 5))
+				s = s.substr(5);
+		}
+		return s;
+	}
+
+	string ObjectiveWords(const CHUDMissionObjective& o)
+	{
+		const char* id = o.GetID();
+		const char* dot = strchr(id, '.');
+		string text = string(dot ? dot + 1 : id);
+		text.MakeLower();
+		return text + " " + LabelWords(o.GetShortDescription()) + " " + LabelWords(o.GetMapLabel());
+	}
+
+	bool HasWord(const string& text, const char* const* words, size_t n)
+	{
+		for (size_t i = 0; i < n; ++i)
+			if (strstr(text.c_str(), words[i]))
+				return true;
+		return false;
+	}
+
+	// an objective that sends the players into a vehicle, after it, to a
+	// place, or to keep it whole (its marker on that vehicle is no target)
+	bool KeepsVehicle(const CHUDMissionObjective& o)
+	{
+		static const char* const s_words[] = { "get_in", "getin", "enter", "drive", "board", "retrieve", "escort", "protect", "follow", "reach",
+			"meet", "steal", "defend", "rescue", "evacuat", "extract", "rendezvous", "get_to", "land_at", "investigate", "secure", "infiltrate",
+			"proceed", "go_to", "find", "push", "paint", "storage" };
+		return HasWord(ObjectiveWords(o), s_words, sizeof(s_words) / sizeof(s_words[0]));
+	}
+
+	// an objective about destroying something (Harbor's "@Harbor_AAA1_Loc"
+	// markers by the AA guns): only then a vehicle by its marker is its
+	// target, unless the enemy sits in it
+	bool DestroyObjective(const CHUDMissionObjective& o)
+	{
+		static const char* const s_words[] = { "destroy", "aaa", "tank", "heli", "boat", "truck", "apc", "jammer", "blow" };
+		return HasWord(ObjectiveWords(o), s_words, sizeof(s_words) / sizeof(s_words[0]));
+	}
+
+	// what the active objectives want destroyed or killed, from its own HUD
+	// (the host sends it every objective, its state and its marker): the
+	// marked enemy's vehicle or soldier, or the enemy's vehicle by the marker
+	// (Harbor's AA guns stand 2-3 m from theirs) - the one first found, kept
+	// for that objective (once destroyed, no other one by it). Every 2 s
+	std::map<string, EntityId> s_objVehicle;
+	void ScanObjectives()
+	{
+		static float s_scanAt = 0.0f;
+		if (Now() < s_scanAt)
+			return;
+		s_scanAt = Now() + 2.0f;
+		std::vector<SObjTarget> found;
+		std::map<string, EntityId> kept;
+		CHUD* pHUD = g_pGame->GetHUD();
+		IVehicleSystem* pVehicles = g_pGame->GetIGameFramework()->GetIVehicleSystem();
+		{
+			IVehicleIteratorPtr it = pVehicles->CreateVehicleIterator();
+			while (IVehicle* pV = it->Next())
+				if (HasPlayer(pV))
+					s_playerVehicles.insert(pV->GetEntityId());
+		}
+		const std::vector<CHUDMissionObjective>* pObjectives = pHUD ? &pHUD->GetMissionObjectiveSystem().GetObjectives() : 0;
+		for (size_t i = 0; pObjectives && i < pObjectives->size(); ++i)
+		{
+			const CHUDMissionObjective& o = (*pObjectives)[i];
+			IEntity* pMarker = o.IsActivated() && o.GetTrackedEntity() ? gEnv->pEntitySystem->GetEntity(o.GetTrackedEntity()) : 0;
+			if (!pMarker)
+				continue;
+			SObjTarget t;
+			t.id = 0;
+			t.objective = o.GetID();
+			t.vehicle = false;
+			std::map<string, EntityId>::const_iterator was = s_objVehicle.find(t.objective);
+			if (IActor* pA = ActorOf(pMarker->GetId()))
+			{
+				bool hostile = false;
+				int alert = 0;
+				if (!pA->IsPlayer() && pA->GetHealth() > 0 && CoopAI::GetMirroredAI(pA->GetEntityId(), hostile, alert) && hostile)
+					t.id = pA->GetEntityId();
+			}
+			else if (KeepsVehicle(o))
+				continue;
+			else if (was != s_objVehicle.end())
+			{
+				// (the one it had for it: while it stands, not another; one by
+				// the marker only while it stays by it and no player took it)
+				IVehicle* pV = pVehicles->GetVehicle(was->second);
+				const bool marked = was->second == pMarker->GetId();
+				if (pV && !Wrecked(pV) && !pV->GetEntity()->IsHidden() && EnemyVehicle(pV) && (!s_playerVehicles.count(was->second) || marked || DestroyObjective(o))
+					&& (marked || pV->GetEntity()->GetWorldPos().GetDistance(pMarker->GetWorldPos()) < 12.0f))
+				{
+					t.id = was->second;
+					t.vehicle = true;
+				}
+				else if (!pV || Wrecked(pV))
+					kept[t.objective] = was->second;
+			}
+			else if (IVehicle* pV = pVehicles->GetVehicle(pMarker->GetId()))
+			{
+				if (!Wrecked(pV) && EnemyVehicle(pV))
+				{
+					t.id = pMarker->GetId();
+					t.vehicle = true;
+				}
+			}
+			else
+			{
+				const Vec3 at = pMarker->GetWorldPos();
+				const bool destroy = DestroyObjective(o);
+				float best = 8.0f;
+				IVehicleIteratorPtr it = pVehicles->CreateVehicleIterator();
+				while (IVehicle* pV = it->Next())
+				{
+					if (Wrecked(pV) || pV->GetEntity()->IsHidden() || !EnemyVehicle(pV) || s_playerVehicles.count(pV->GetEntityId()))
+						continue;
+					// (by a marker of an objective that is not about destroying
+					// something - a meeting point, a command post - only one with
+					// the enemy in it)
+					if (!destroy && !CrewHostile(pV))
+						continue;
+					const float d = pV->GetEntity()->GetWorldPos().GetDistance(at);
+					if (d < best)
+					{
+						best = d;
+						t.id = pV->GetEntityId();
+						t.vehicle = true;
+					}
+				}
+			}
+			if (t.vehicle && t.id)
+				kept[t.objective] = t.id;
+			// (two objectives on one target: once)
+			bool twice = false;
+			for (size_t k = 0; k < found.size() && !twice; ++k)
+				twice = found[k].id == t.id;
+			if (t.id && !twice)
+				found.push_back(t);
+		}
+		s_objVehicle.swap(kept);
+		// (each change in the log)
+		for (size_t i = 0; i < found.size(); ++i)
+		{
+			bool known = false;
+			for (size_t k = 0; k < s_objTargets.size() && !known; ++k)
+				known = s_objTargets[k].id == found[i].id;
+			if (!known)
+				CryLogAlways("[CoopAgent] objective %s: %s %s is to be %s", found[i].objective.c_str(), found[i].vehicle ? "the vehicle" : "the enemy",
+					NameOf(found[i].id), found[i].vehicle ? "destroyed" : "killed");
+		}
+		for (size_t k = 0; k < s_objTargets.size(); ++k)
+		{
+			bool still = false;
+			for (size_t i = 0; i < found.size() && !still; ++i)
+				still = s_objTargets[k].id == found[i].id;
+			if (!still)
+				CryLogAlways("[CoopAgent] objective %s: %s is no target any more", s_objTargets[k].objective.c_str(), NameOf(s_objTargets[k].id));
+		}
+		s_objTargets.swap(found);
+	}
+
+	// where a rocket goes into it: the middle of its box, lower down (a
+	// helicopter's box holds its rotor, a truck's middle may be air)
+	void VehicleAims(IVehicle* pVehicle, Vec3 aims[2])
+	{
+		AABB box;
+		pVehicle->GetEntity()->GetWorldBounds(box);
+		if (box.IsEmpty())
+		{
+			aims[0] = aims[1] = pVehicle->GetEntity()->GetWorldPos() + Vec3(0, 0, 1.0f);
+			return;
+		}
+		const Vec3 c = box.GetCenter();
+		const float h = box.max.z - box.min.z;
+		aims[0] = Vec3(c.x, c.y, box.min.z + h * 0.45f);
+		aims[1] = Vec3(c.x, c.y, box.min.z + h * 0.25f);
+	}
+
+	// a rocket from there toward that point of the vehicle meets the vehicle
+	// (or one of its crew) first; where. It flies through leaves and grass
+	// (pierceability 8: its own guiding ray's), not through the ground
+	bool RocketReaches(CPlayer* pMe, const Vec3& from, IVehicle* pVehicle, const Vec3& aim, Vec3& impact)
+	{
+		IPhysicalEntity* skip[2];
+		int n = 0;
+		if (IPhysicalEntity* p = pMe->GetEntity()->GetPhysics())
+			skip[n++] = p;
+		if (s_heldPhys)
+			skip[n++] = s_heldPhys;
+		ray_hit hits[4];
+		for (int i = 0; i < 4; ++i)
+		{
+			hits[i].dist = -1.0f;
+			hits[i].pCollider = 0;
+		}
+		const int flags = (geom_colltype_ray << rwi_colltype_bit) | rwi_colltype_any | (8 & rwi_pierceability_mask) | (geom_colltype14 << rwi_colltype_bit);
+		gEnv->pPhysicalWorld->RayWorldIntersection(from, (aim - from) * 1.1f, ent_all, flags, hits, 4, skip, n);
+		if (hits[0].dist < 0.0f || !hits[0].pCollider)
+			return false;
+		impact = hits[0].pt;
+		IEntity* pHit = gEnv->pEntitySystem->GetEntityFromPhysics(hits[0].pCollider);
+		if (pHit == pVehicle->GetEntity())
+			return true;
+		IActor* pActor = pHit ? ActorOf(pHit->GetId()) : 0;
+		return pActor && pActor->GetLinkedVehicle() == pVehicle;
+	}
+
+	// a shot at it from there: the point to aim at (and which), where it
+	// hits; a flying one not right over it (it comes down there)
+	bool LawShot(CPlayer* pMe, const Vec3& from, const Vec3& pos, IVehicle* pVehicle, int& index, Vec3& aim, Vec3& impact)
+	{
+		if (Flies(pVehicle) && Dist2D(pVehicle->GetEntity()->GetWorldPos(), pos) < FALL_FRIEND)
+			return false;
+		Vec3 aims[2];
+		VehicleAims(pVehicle, aims);
+		for (int k = 0; k < 2; ++k)
+			if (RocketReaches(pMe, from, pVehicle, aims[k], impact) && impact.GetDistance(pos) >= LAW_NEAR)
+			{
+				index = k;
+				aim = aims[k];
+				return true;
+			}
+		return false;
+	}
+
+	// the side of the vehicle toward it, about a metre up: where a ray from
+	// its chest meets the hull
+	bool HullPoint(CPlayer* pMe, const Vec3& pos, IVehicle* pVehicle, Vec3& hull)
+	{
+		AABB box;
+		pVehicle->GetEntity()->GetWorldBounds(box);
+		if (box.IsEmpty())
+			return false;
+		const Vec3 from = pos + Vec3(0, 0, 1.0f);
+		const Vec3 c = box.GetCenter();
+		const Vec3 to(c.x, c.y, min(c.z, box.min.z + 1.1f));
+		IPhysicalEntity* skip[2];
+		int n = 0;
+		if (IPhysicalEntity* p = pMe->GetEntity()->GetPhysics())
+			skip[n++] = p;
+		if (s_heldPhys)
+			skip[n++] = s_heldPhys;
+		ray_hit hit;
+		hit.pCollider = 0;
+		if (!gEnv->pPhysicalWorld->RayWorldIntersection(from, to - from, ent_rigid | ent_sleeping_rigid | ent_static | ent_terrain, rwi_stop_at_pierceable | rwi_colltype_any, &hit, 1, skip, n)
+			|| !HitIs(hit, pVehicle->GetEntity()))
+			return false;
+		hull = hit.pt;
+		return true;
+	}
+
+	// where its own charges are (a projectile is never in the proximity
+	// grid: the weapon system's list of them, its own by their owner)
+	void OwnCharges(CPlayer* pMe, std::vector<Vec3>& out)
+	{
+		out.clear();
+		CWeaponSystem* pWeapons = g_pGame->GetWeaponSystem();
+		if (!pWeapons)
+			return;
+		SProjectileQuery query;
+		query.box = AABB(Vec3(ZERO), Vec3(ZERO));    // (empty - min == max - is all of them; its constructor leaves the box unset)
+		query.ammoName = "c4explosive";
+		pWeapons->QueryProjectiles(query);
+		for (int i = 0; i < query.nCount; ++i)
+		{
+			IEntity* pEntity = query.pResults[i];
+			if (!pEntity || stricmp(pEntity->GetClass()->GetName(), "c4explosive"))
+				continue;
+			CProjectile* pProjectile = pWeapons->GetProjectile(pEntity->GetId());
+			if (pProjectile && pProjectile->GetOwnerId() == pMe->GetEntityId())
+				out.push_back(pEntity->GetWorldPos());
+		}
+	}
+
+	// its charges on the vehicle (in its box, a little grown)
+	int ChargesOn(CPlayer* pMe, IVehicle* pVehicle)
+	{
+		AABB box;
+		pVehicle->GetEntity()->GetWorldBounds(box);
+		if (box.IsEmpty())
+			return 0;
+		box.Expand(Vec3(0.8f, 0.8f, 0.8f));
+		std::vector<Vec3> charges;
+		OwnCharges(pMe, charges);
+		int n = 0;
+		for (size_t i = 0; i < charges.size(); ++i)
+			n += box.IsContainPoint(charges[i]) ? 1 : 0;
+		return n;
+	}
+
+	// a vehicle of the players' (one sits in it, or sat in it) with a charge
+	// of its on it (the detonator sets off all of them); 0: none
+	IVehicle* ChargeOnOurs(const std::vector<Vec3>& charges, IVehicle* pExcept)
+	{
+		if (charges.empty())
+			return 0;
+		IVehicleIteratorPtr it = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
+		while (IVehicle* pV = it->Next())
+		{
+			if (pV == pExcept || Wrecked(pV) || !(HasPlayer(pV) || (s_playerVehicles.count(pV->GetEntityId()) && !ObjectiveTarget(pV->GetEntityId()))))
+				continue;
+			AABB box;
+			pV->GetEntity()->GetWorldBounds(box);
+			if (box.IsEmpty())
+				continue;
+			box.Expand(Vec3(0.5f, 0.5f, 0.5f));
+			for (size_t i = 0; i < charges.size(); ++i)
+				if (box.IsContainPoint(charges[i]))
+					return pV;
+		}
+		return 0;
+	}
+
+	// its C4 usable: charges, and none of its charges on a vehicle of the
+	// players' (the detonator would set that one off too; said once a vehicle)
+	bool C4Usable(CPlayer* pMe)
+	{
+		if (Charges(pMe) <= 0)
+			return false;
+		std::vector<Vec3> own;
+		OwnCharges(pMe, own);
+		IVehicle* pOurs = ChargeOnOurs(own, 0);
+		static EntityId s_told = 0;
+		if (pOurs && s_told != pOurs->GetEntityId())
+		{
+			s_told = pOurs->GetEntityId();
+			Event("its C4 is held back: a charge of its sits on %s, a vehicle of the players'", pOurs->GetEntity()->GetName());
+		}
+		return !pOurs;
+	}
+
+	// the nearest one of its own (a player, a soldier of ours) within that
+	// much of there (flat: on the map, whatever the height); 0: nobody
+	IActor* FriendNear(CPlayer* pMe, const Vec3& at, float radius, bool flat = false)
+	{
+		IActor* pNearest = 0;
+		float nearest = radius;
+		IActorIteratorPtr it = g_pGame->GetIGameFramework()->GetIActorSystem()->CreateActorIterator();
+		while (IActor* pActor = it->Next())
+		{
+			if (pActor == pMe)
+				continue;
+			if (pActor->IsPlayer())
+			{
+				if (!InGame(pActor))
+					continue;
+			}
+			else
+			{
+				bool hostile = false;
+				int alert = 0;
+				if (pActor->GetHealth() <= 0 || pActor->GetEntity()->IsHidden() || !CoopAI::GetMirroredAI(pActor->GetEntityId(), hostile, alert) || hostile)
+					continue;
+			}
+			const Vec3 p = pActor->GetEntity()->GetWorldPos();
+			const float d = flat ? Dist2D(p, at) : p.GetDistance(at);
+			if (d < nearest)
+			{
+				nearest = d;
+				pNearest = pActor;
+			}
+		}
+		return pNearest;
+	}
+
+	// one of its own by what it is about to blow up: it waits, and a player
+	// is asked in the chat to step away (each game shows it in its own
+	// language: GameRules' OnChatMessage); one line in 12 s, whoever it is
+	void AskToStepAway(CPlayer* pMe, IActor* pFriend, IVehicle* pTarget, bool c4)
+	{
+		static float s_askedAt = -100.0f;
+		static EntityId s_asked = 0;
+		if (Now() - s_askedAt < 12.0f)
+			return;
+		s_askedAt = Now();
+		s_asked = pFriend->GetEntityId();
+		Event("waits: %s is %.0f m from %s, which it is about to blow up%s", pFriend->GetEntity()->GetName(),
+			pFriend->GetEntity()->GetWorldPos().GetDistance(pTarget->GetEntity()->GetWorldPos()), pTarget->GetEntity()->GetName(),
+			pFriend->IsPlayer() ? " (asks him to step away)" : "");
+		CGameRules* pRules = g_pGame->GetGameRules();
+		if (!pFriend->IsPlayer() || !pRules)
+			return;
+		string text;
+		text.Format(c4 ? "%s, step away from the target: I'm about to set off the C4" : "%s, step away from the target: I'm about to fire a rocket at it",
+			pFriend->GetEntity()->GetName());
+		pRules->SendChatMessage(eChatToAll, pMe->GetEntityId(), 0, text.c_str());
+	}
+
+	// a LAW or C4 lying close by, for a vehicle it has nothing to destroy
+	// with (the levels put them by what is to be destroyed: Harbor's AA
+	// guns); Loot goes for it (s_heavy.fetch)
+	void FetchHeavy(CPlayer* pMe, const Vec3& pos, IVehicle* pFor, bool c4Too)
+	{
+		static float s_lookAt = 0.0f;
+		if (Now() < s_lookAt || Now() < s_fetchPauseUntil || s_bot.loot || s_chase)
+			return;
+		s_lookAt = Now() + 3.0f;
+		IActor* pLead = FollowedLeader();
+		if (pLead && Dist2D(pLead->GetEntity()->GetWorldPos(), pos) > 55.0f)
+			return;
+		const bool wantLaw = !ItemOf(pMe, "LAW");
+		const bool wantC4 = c4Too && Charges(pMe) <= 0;
+		if (!wantLaw && !wantC4)
+			return;
+		const float range = 50.0f;
+		SEntityProximityQuery query;
+		query.box = AABB(pos - Vec3(range, range, 8.0f), pos + Vec3(range, range, 8.0f));
+		gEnv->pEntitySystem->QueryProximity(query);
+		IItemSystem* pItems = g_pGame->GetIGameFramework()->GetIItemSystem();
+		IEntity* pFound = 0;
+		bool foundSettled = false;
+		float best = range;
+		for (int i = 0; i < query.nCount; ++i)
+		{
+			IEntity* pEntity = query.pEntities[i];
+			if (!pEntity || LootGivenUp(pEntity->GetId()))
+				continue;
+			IItem* pItem = pItems->GetItem(pEntity->GetId());
+			if (!pItem || pItem->GetOwnerId() || pEntity->IsHidden())
+			{
+				if (pItem)
+					s_bot.lootSeen.erase(pEntity->GetId());
+				continue;
+			}
+			// (lying with no owner a moment first, as FindLoot's: the LAW or
+			// C4 the server gives the host comes here first with no owner)
+			const bool settled = LootSettled(pEntity->GetId());
+			const char* cls = pEntity->GetClass()->GetName();
+			// (not the empty ones dropped by whoever fired them: they stay)
+			IFireMode* pMode = FireModeOf(pItem);
+			const bool law = wantLaw && !stricmp(cls, "LAW") && pMode && pMode->GetAmmoCount() > 0;
+			const bool c4 = wantC4 && !stricmp(cls, "C4");
+			if (!law && !c4)
+				continue;
+			const float d = Dist2D(pEntity->GetWorldPos(), pos);
+			if (d < best && fabsf(pEntity->GetWorldPos().z - pos.z) < 6.0f)
+			{
+				best = d;
+				pFound = pEntity;
+				foundSettled = settled;
+			}
+		}
+		// (the nearest not settled yet: looked at again in a moment)
+		if (pFound && !foundSettled)
+		{
+			s_lookAt = Now() + 0.5f;
+			return;
+		}
+		if (!pFound)
+		{
+			static EntityId s_toldFor = 0;
+			if (s_toldFor != pFor->GetEntityId())
+			{
+				s_toldFor = pFor->GetEntityId();
+				Event("nothing to destroy %s with (no rockets, no C4) and none lying within %.0f m", pFor->GetEntity()->GetName(), range);
+			}
+			return;
+		}
+		s_bot.loot = pFound->GetId();
+		s_bot.lootClass = pFound->GetClass()->GetName();
+		s_bot.lootSince = Now();
+		s_bot.lootUses = 0;
+		s_bot.lootNear = 1000.0f;
+		s_heavy.fetch = pFound->GetId();
+		Event("goes to pick up the %s %.0f m off, for %s", pFound->GetClass()->GetName(), best, pFor->GetEntity()->GetName());
+	}
+
+	void HeavyPhase(int phase)
+	{
+		if (CPlayer* pMe = LocalPlayer())
+			CryLogAlways("[CoopAgent] explosives at %s: phase %d -> %d (rockets %d, C4 %d, in hand %s)", NameOf(s_heavy.target), s_heavy.phase, phase,
+				Rockets(pMe), Charges(pMe), pMe->GetCurrentItem() ? pMe->GetCurrentItem()->GetEntity()->GetClass()->GetName() : "nothing");
+		s_heavy.phase = phase;
+		s_heavy.phaseAt = Now();
+		s_heavy.steadySince = -1.0f;
+		s_heavy.checkAt = 0.0f;
+		s_heavy.clearAt = Now();
+		s_heavy.waitSince = -1.0f;
+		s_heavy.selectAt = 0.0f;
+		s_heavy.pressedAt = -1.0f;
+		s_heavy.spot.zero();
+	}
+
+	// the order it was given is done with
+	void HeavyOrderDone()
+	{
+		s_heavy.ordered = false;
+		s_heavy.orderKind = 0;
+		s_heavy.orderTarget.clear();
+	}
+
+	// the job is over: the rifle back, nothing again for a while (a charge
+	// planted stays remembered: set off later)
+	void HeavyOver(CPlayer* pMe, float pause)
+	{
+		if ((s_heavy.phase == 12 || s_heavy.phase == 13) && s_heavy.pressedAt >= 0.0f)
+		{
+			s_heavy.plantedOn = s_heavy.target;
+			s_heavy.plantedAt = Now();
+		}
+		s_heavy.jobKind = 0;
+		s_heavy.phase = 0;
+		s_heavy.nextAt = Now() + pause;
+		s_heavy.waitSince = -1.0f;
+		s_heavy.told = false;
+		Fire(pMe, false);
+		ChooseWeapon(pMe, true);
+	}
+
+	// a job left for something else (a revive, falling back, a ride, a
+	// cutscene: Think got no further than that last frame): over at once,
+	// the LAW away (a rocket still flying no longer follows its eyes to the
+	// body it runs to)
+	void HeavyLeft(CPlayer* pMe)
+	{
+		CryLogAlways("[CoopAgent] the %s at %s is over: it had something else to do", s_heavy.phase < 10 ? "LAW shot" : "C4", NameOf(s_heavy.target));
+		HeavyOver(pMe, 3.0f);
+	}
+
+	// the next vehicle to destroy, and how: a shot from here with the LAW
+	// (rockets enough, a clear line, far enough from it), going for a shot
+	// at one an objective wants destroyed, or C4 on one that stands still.
+	// The objective's first, an enemy's within its fight's reach after.
+	// Nothing for it (no rockets, no C4): a LAW or C4 lying close by, when
+	// no fight is on
+	bool StartHeavy(CPlayer* pMe, const Vec3& pos, const Vec3& eye, bool quiet, bool walkOk)
+	{
+		// (a charge of its on a vehicle of the players': no detonator, so no
+		// new charge either)
+		const int charges = C4Usable(pMe) ? Charges(pMe) : 0;
+		const int rockets = Rockets(pMe);
+		IActor* pLead = FollowedLeader();
+		const bool stays = s_bot.order == eO_Hold || s_bot.order == eO_Goto;
+		const bool named = s_heavy.ordered && !s_heavy.orderTarget.empty();
+		const int kind = s_heavy.ordered ? s_heavy.orderKind : 0;
+		IVehicle* pBest = 0;
+		int bestPhase = 0, bestIndex = 0;
+		float bestScore = 1e9f;
+		Vec3 bestAim(ZERO), bestImpact(ZERO);
+		IVehicle* pNothingFor = 0;
+		bool nothingForC4 = false;
+		IVehicleIteratorPtr it = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
+		while (IVehicle* pV = it->Next())
+		{
+			IEntity* pE = pV->GetEntity();
+			if (Wrecked(pV) || pE->IsHidden() || HasPlayer(pV))
+				continue;
+			if (named && stricmp(pE->GetName(), s_heavy.orderTarget.c_str()))
+				continue;
+			const bool objective = ObjectiveTarget(pE->GetId()) != 0;
+			const bool hostile = CrewHostile(pV);
+			const bool told = named || (s_heavy.ordered && (objective || hostile));
+			if (!named && !objective && !hostile)
+				continue;
+			std::map<EntityId, float>::const_iterator noLine = s_heavyNoLine.find(pE->GetId());
+			if (!named && noLine != s_heavyNoLine.end() && Now() < noLine->second)
+				continue;
+			const Vec3 at = pE->GetWorldPos();
+			const float d = at.GetDistance(pos);
+			// (within its fight's reach and 100 m of the one it follows: past
+			// 120 m from him it is put back next to him)
+			const float leadD = pLead ? Dist2D(at, pLead->GetEntity()->GetWorldPos()) : Dist2D(at, pos);
+			if (!named && (leadD > HEAVY_LEASH || d > (objective ? 200.0f : 150.0f)))
+				continue;
+			const SHeavyKind* pKind = HeavyKind(pV);
+			const int need = RocketsFor(pV);
+			const bool lawOk = rockets > 0 && kind != 2 && (rockets >= need || objective || told);
+			// (C4 on an enemy's vehicle only for a tank or an APC it has no
+			// rockets enough for: walking up to a jeep's gunner is no plan)
+			const bool c4Ok = charges > 0 && kind != 1 && pKind->c4 && !Flies(pV) && StandsStill(pV) && !stays
+				&& (objective || told || (pKind->rockets >= 2 && !lawOk));
+			int index = 0;
+			Vec3 aim(ZERO), impact(ZERO);
+			const bool shot = lawOk && d >= LAW_NEAR && d <= 200.0f && LawShot(pMe, eye, pos, pV, index, aim, impact);
+			// (a shot from afar before walking up to it with C4, in the open next
+			// to it; no shot from anywhere on the way: C4 after all, phase 1)
+			int phase = 0;
+			if (shot)
+				phase = 2;
+			else if (lawOk && (objective || told) && !stays && walkOk)
+				phase = 1;
+			else if (c4Ok && walkOk)
+				phase = 11;
+			if (!phase)
+			{
+				if (!pNothingFor && (objective || told) && rockets == 0 && (charges == 0 || !pKind->c4))
+				{
+					pNothingFor = pV;
+					nothingForC4 = pKind->c4 && !Flies(pV) && StandsStill(pV);
+				}
+				continue;
+			}
+			// the objective's first, then one it can shoot at from here, then
+			// the helicopter (it hits hardest), then the nearest
+			const float score = d + (objective || told ? 0.0f : 100.0f) - (phase == 2 ? 40.0f : 0.0f)
+				- (!stricmp(pE->GetClass()->GetName(), "Asian_helicopter") ? 30.0f : 0.0f);
+			if (score < bestScore)
+			{
+				bestScore = score;
+				pBest = pV;
+				bestPhase = phase;
+				bestIndex = index;
+				bestAim = aim;
+				bestImpact = impact;
+			}
+		}
+		if (!pBest)
+		{
+			if (pNothingFor && !stays && quiet)
+				FetchHeavy(pMe, pos, pNothingFor, nothingForC4);
+			return false;
+		}
+		IEntity* pE = pBest->GetEntity();
+		const SObjTarget* pObj = ObjectiveTarget(pE->GetId());
+		s_heavy.target = pE->GetId();
+		s_heavy.fired = s_heavy.misses = s_heavy.tries = s_heavy.planted = 0;
+		s_heavy.told = s_heavy.ordered;
+		s_heavy.jobKind = kind;
+		s_heavy.placeTries = 0;
+		s_heavy.objective = pObj ? pObj->objective : string();
+		HeavyPhase(bestPhase);
+		s_heavy.aimIndex = bestIndex;
+		s_heavy.aim = bestAim;
+		s_heavy.impact = bestImpact;
+		string why;
+		if (pObj)
+			why.Format("objective %s", pObj->objective.c_str());
+		else if (s_heavy.ordered)
+			why = "told to";
+		else
+			why = "its crew is the enemy's";
+		Event("%s %s (%s, %s, %.0f m; %d rocket(s) for it, it has %d; %d C4)",
+			bestPhase == 2 ? "fires the LAW at" : bestPhase == 1 ? "goes for a shot with the LAW at" : "goes to plant C4 on",
+			pE->GetName(), pE->GetClass()->GetName(), why.c_str(), pE->GetWorldPos().GetDistance(pos), RocketsFor(pBest), rockets, charges);
+		return true;
+	}
+
+	// a place to fire at it from: by the one it follows (as a rule he sees
+	// it), else round it 35 and 55 m off - the nearest to it with a line to
+	// the vehicle, out of the water, within reach of him. It went straight
+	// for the AA gun from the warehouse with the LAW it picked up there and
+	// got no nearer for a minute (the autotester's game, 2026-10-25)
+	bool ShotPlace(CPlayer* pMe, const Vec3& pos, IVehicle* pVehicle, Vec3& place)
+	{
+		const Vec3 at = pVehicle->GetEntity()->GetWorldPos();
+		const bool flies = Flies(pVehicle);
+		Vec3 aims[2];
+		VehicleAims(pVehicle, aims);
+		IActor* pLead = FollowedLeader();
+		std::vector<Vec3> tries;
+		// (by him, 2 m to his side across the line to it - not his body in
+		// the line; not where he stands higher than it: up on a stack, a roof,
+		// a tower it arrives under him)
+		if (pLead)
+		{
+			const Vec3 l = pLead->GetEntity()->GetWorldPos();
+			if (l.z - pos.z < 1.2f)
+			{
+				Vec3 across(at.y - l.y, l.x - at.x, 0.0f);
+				across = across.GetNormalizedSafe(Vec3(1, 0, 0));
+				tries.push_back(l + across * 2.0f);
+				tries.push_back(l - across * 2.0f);
+			}
+		}
+		static const float s_radii[2] = { 35.0f, 55.0f };
+		for (int r = 0; r < 2; ++r)
+			for (int k = 0; k < 12; ++k)
+			{
+				const float a = k * gf_PI / 6.0f;
+				Vec3 p(at.x + cos_tpl(a) * s_radii[r], at.y + sin_tpl(a) * s_radii[r], 0.0f);
+				p.z = gEnv->p3DEngine->GetTerrainElevation(p.x, p.y);
+				tries.push_back(p);
+			}
+		float best = 1e9f;
+		for (size_t i = 0; i < tries.size(); ++i)
+		{
+			const Vec3& p = tries[i];
+			if (pLead && Dist2D(p, pLead->GetEntity()->GetWorldPos()) > HEAVY_LEASH)
+				continue;
+			if ((flies && Dist2D(p, at) < FALL_FRIEND + 3.0f) || p.GetDistance(at) < LAW_NEAR + 3.0f || p.GetDistance(at) > 145.0f)
+				continue;
+			bool bad = false;
+			for (size_t b = 0; b < s_badPlaces.size() && !bad; ++b)
+				bad = s_badPlaces[b].target == pVehicle->GetEntityId() && Now() - s_badPlaces[b].when < 60.0f && Dist2D(s_badPlaces[b].at, p) < 4.0f;
+			if (bad)
+				continue;
+			if (gEnv->p3DEngine->GetWaterLevel(&p) > p.z + 0.3f)
+				continue;
+			const Vec3 eye = p + Vec3(0, 0, 1.6f);
+			bool ok = false;
+			for (int k = 0; k < 2 && !ok; ++k)
+			{
+				Vec3 impact;
+				ok = RocketReaches(pMe, eye, pVehicle, aims[k], impact) && impact.GetDistance(p) >= LAW_NEAR;
+			}
+			const float d = Dist2D(p, pos);
+			if (ok && d < best)
+			{
+				best = d;
+				place = p;
+			}
+		}
+		return best < 1e9f;
+	}
+
+	// a point that far from the vehicle, on its side toward the one it
+	// follows when that is away from the vehicle as well
+	Vec3 AwayFrom(const Vec3& pos, const Vec3& at, float metres)
+	{
+		Vec3 away(pos.x - at.x, pos.y - at.y, 0.0f);
+		away = away.GetNormalizedSafe(Vec3(0, 1, 0));
+		if (IActor* pLead = FollowedLeader())
+		{
+			Vec3 toLead = pLead->GetEntity()->GetWorldPos() - at;
+			toLead.z = 0.0f;
+			toLead = toLead.GetNormalizedSafe(away);
+			if (toLead.Dot(away) > -0.3f)
+				away = (away + toLead).GetNormalizedSafe(away);
+		}
+		Vec3 spot = at + away * metres;
+		spot.z = gEnv->p3DEngine->GetTerrainElevation(spot.x, spot.y);
+		return spot;
+	}
+
+	// one step of it; true while busy with it (no other fight, no walking
+	// after the leader meanwhile)
+	bool HeavyStep(CPlayer* pMe, const Vec3& pos, const Vec3& eye, int thinkFrame)
+	{
+		const float now = Now();
+		ScanObjectives();
+		while (!s_ownBlasts.empty() && now - s_ownBlasts.front().at > 30.0f)
+			s_ownBlasts.pop_front();
+		s_heavy.steppedFrame = thinkFrame;
+		// (an order given while a job ran: its time counts from when it may
+		// be tried)
+		if (s_heavy.phase != 0 && s_heavy.ordered)
+			s_heavy.orderAt = now;
+		if (s_heavy.phase == 0)
+		{
+			// told to set off its charge: that, whatever else (it may walk away
+			// from it even told to stay)
+			if (s_heavy.ordered && s_heavy.orderKind == 3)
+			{
+				IVehicle* pOn = s_heavy.plantedOn ? g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle(s_heavy.plantedOn) : 0;
+				HeavyOrderDone();
+				if (!pOn || Wrecked(pOn) || HasPlayer(pOn) || !ChargesOn(pMe, pOn))
+				{
+					Event("no C4 of its to set off any more");
+					s_heavy.plantedOn = 0;
+					return false;
+				}
+				s_heavyNoLine.erase(s_heavy.plantedOn);
+				s_heavy.target = s_heavy.plantedOn;
+				s_heavy.told = true;
+				s_heavy.jobKind = 2;
+				s_heavy.objective.clear();
+				HeavyPhase(14);
+				Event("sets off the C4 on %s as told, from far enough", pOn->GetEntity()->GetName());
+			}
+		}
+		if (s_heavy.phase == 0)
+		{
+			if (s_heavy.ordered && now - s_heavy.orderAt > 10.0f)
+			{
+				Event("no LAW shot nor C4 after all: %s", Rockets(pMe) + Charges(pMe) <= 0 ? "it has no rockets and no C4" : "no such vehicle of the enemy's in reach, or no shot at it");
+				HeavyOrderDone();
+			}
+			if (pMe->GetLinkedVehicle() || pMe->IsSwimming() || pMe->ShouldSwim() || s_bot.cloakEscape)
+				return false;
+			// (the one it follows in a vehicle: it waits to be seated by it - a
+			// shot from where it stands at most)
+			IActor* pFollowed = FollowedLeader();
+			const bool boardingNow = (pFollowed && pFollowed->GetLinkedVehicle()) || now - s_boardingAt < 1.0f;
+			if (!s_heavy.ordered && (!s_bot.fireAtWill || now < s_heavy.nextAt))
+				return false;
+			if (now < s_heavy.scanAt || now < s_bot.reloadAt)
+				return false;
+			s_heavy.scanAt = now + 0.5f;
+			if (COffHand* pOffHand = OffHand(pMe))
+				if (pOffHand->GetOffHandState() != eOHS_INIT_STATE)
+					return false;
+			// a charge it planted, still there on the enemy's vehicle: set off
+			// once far enough from it (not one of ours took that vehicle since,
+			// not while told to do something else)
+			IVehicle* pPlanted = s_heavy.plantedOn ? g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle(s_heavy.plantedOn) : 0;
+			if (s_heavy.plantedOn && (!pPlanted || Wrecked(pPlanted) || HasPlayer(pPlanted) || now - s_heavy.plantedAt > 180.0f || !ChargesOn(pMe, pPlanted)
+				|| !(CrewHostile(pPlanted) || ObjectiveTarget(s_heavy.plantedOn))))
+				s_heavy.plantedOn = 0;
+			std::map<EntityId, float>::const_iterator plantedNoLine = s_heavy.plantedOn ? s_heavyNoLine.find(s_heavy.plantedOn) : s_heavyNoLine.end();
+			const bool plantedWaits = plantedNoLine != s_heavyNoLine.end() && now < plantedNoLine->second;
+			const bool toldOther = s_heavy.ordered && !(s_heavy.orderKind == 2 && pPlanted && !stricmp(s_heavy.orderTarget.c_str(), pPlanted->GetEntity()->GetName()));
+			if (pPlanted && s_heavy.plantedOn && !plantedWaits && !toldOther && !boardingNow && s_bot.order != eO_Hold && s_bot.order != eO_Goto)
+			{
+				s_heavy.target = s_heavy.plantedOn;
+				s_heavy.told = s_heavy.ordered;
+				HeavyOrderDone();
+				HeavyPhase(14);
+				Event("back to the C4 on %s: sets it off from far enough", pPlanted->GetEntity()->GetName());
+			}
+			if (s_heavy.phase == 0)
+			{
+				// (a fetch only with no fight on: it walked to the LAW by the AA
+				// gun not shooting back, the review)
+				const bool quiet = now - s_bot.hitAt > 8.0f && !(s_bot.enemy && now - s_bot.enemySeenAt < 8.0f);
+				// (no walk to a vehicle with a fight on here: it ended at once,
+				// a pair of lines every few seconds)
+				IActor* pNow = ActorOf(s_bot.enemy);
+				const bool fightNow = now - s_bot.hitAt < 3.0f || (pNow && now - s_bot.enemySeenAt < 2.0f && !pNow->GetLinkedVehicle()
+					&& pNow->GetEntity()->GetWorldPos().GetDistance(pos) < 40.0f);
+				if (!StartHeavy(pMe, pos, eye, quiet && !boardingNow, !fightNow && !boardingNow))
+					return false;
+				HeavyOrderDone();
+			}
+		}
+		IVehicle* pTarget = g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle(s_heavy.target);
+		if (!pTarget || pTarget->GetEntity()->IsHidden() || HasPlayer(pTarget))
+		{
+			Event("%s is gone, or one of ours got in: no explosives at it", NameOf(s_heavy.target));
+			if (s_heavy.plantedOn == s_heavy.target)
+				s_heavy.plantedOn = 0;
+			HeavyOver(pMe, 1.0f);
+			return false;
+		}
+		const char* name = pTarget->GetEntity()->GetName();
+		const string forObjective = s_heavy.objective.empty() ? string() : " (objective " + s_heavy.objective + ")";
+		if (Wrecked(pTarget))
+		{
+			// (its rocket on the way or its charge set off: its own doing; the
+			// host's word comes before the rocket's flight is over)
+			if (s_heavy.fired && s_heavy.phase >= 3 && s_heavy.phase <= 5)
+				Event("%s is destroyed: the LAW, %d rocket(s)%s", name, s_heavy.fired, forObjective.c_str());
+			else if (s_heavy.planted && s_heavy.phase >= 14)
+				Event("%s is destroyed: C4%s", name, forObjective.c_str());
+			else
+				Event("%s is destroyed", name);
+			if (s_heavy.plantedOn == s_heavy.target)
+				s_heavy.plantedOn = 0;
+			HeavyOver(pMe, 1.0f);
+			return false;
+		}
+		const Vec3 at = pTarget->GetEntity()->GetWorldPos();
+		const float d = at.GetDistance(pos);
+		const bool objective = ObjectiveTarget(s_heavy.target) != 0 || !s_heavy.objective.empty();
+		// told to hold fire, to stay or to go somewhere since: over (not a
+		// job it was told to do, for the fire; not the standing ones, for the
+		// order)
+		const bool walks = s_heavy.phase == 1 || s_heavy.phase == 11 || (s_heavy.phase == 14 && !s_heavy.told);
+		if ((!s_bot.fireAtWill && !s_heavy.told) || ((s_bot.order == eO_Hold || s_bot.order == eO_Goto) && walks))
+		{
+			Event("no explosives at %s after all: %s", name, !s_bot.fireAtWill && !s_heavy.told ? "told to hold fire" : "told to stay or go elsewhere");
+			HeavyOver(pMe, 3.0f);
+			return false;
+		}
+		// far from the one it follows: back (past 120 m it is put next to him)
+		IActor* pLead = FollowedLeader();
+		if (walks && pLead && Dist2D(pLead->GetEntity()->GetWorldPos(), pos) > HEAVY_LEASH + 10.0f)
+		{
+			Event("leaves %s: %s is %.0f m off", name, pLead->GetEntity()->GetName(), Dist2D(pLead->GetEntity()->GetWorldPos(), pos));
+			s_heavyNoLine[s_heavy.target] = now + 30.0f;
+			if (s_heavy.phase == 1 && !s_heavy.spot.IsZero())
+			{
+				SBadPlace b = { s_heavy.target, s_heavy.spot, now };
+				s_badPlaces.push_back(b);
+			}
+			HeavyOver(pMe, 2.0f);
+			return false;
+		}
+		// shot at (not by that vehicle's crew: those are why it is here), or
+		// an enemy close in sight: the fight first (on the way, waiting)
+		IActor* pShooter = ActorOf(LastShooter(2.0f));
+		const bool underFire = now - s_bot.hitAt < 2.0f && HitsWithin(3.0f) >= 2 && !(pShooter && pShooter->GetLinkedVehicle() == pTarget);
+		IActor* pFoe = ActorOf(s_bot.enemy);
+		const bool foeClose = pFoe && now - s_bot.enemySeenAt < 1.0f && pFoe->GetLinkedVehicle() != pTarget
+			&& pFoe->GetEntity()->GetWorldPos().GetDistance(pos) < 30.0f;
+		Fire(pMe, false);
+
+		// ---- the LAW
+		if (s_heavy.phase == 1)
+		{
+			if (underFire || foeClose || now - s_heavy.phaseAt > 60.0f)
+			{
+				Event("stops going for a shot at %s: %s", name, underFire ? "under fire" : foeClose ? "an enemy close" : "found none in a minute");
+				if (!underFire && !foeClose)
+				{
+					s_heavyNoLine[s_heavy.target] = now + 30.0f;
+					if (!s_heavy.spot.IsZero())
+					{
+						// (a place it never got to: another one next time)
+						SBadPlace b = { s_heavy.target, s_heavy.spot, now };
+						s_badPlaces.push_back(b);
+					}
+				}
+				HeavyOver(pMe, underFire || foeClose ? 6.0f : 2.0f);
+				return false;
+			}
+			if (now >= s_heavy.checkAt)
+			{
+				s_heavy.checkAt = now + 0.4f;
+				if (d >= LAW_NEAR && d <= 150.0f && LawShot(pMe, eye, pos, pTarget, s_heavy.aimIndex, s_heavy.aim, s_heavy.impact))
+				{
+					Event("has a shot at %s from here (%.0f m)", name, d);
+					HeavyPhase(2);
+					return true;
+				}
+			}
+			// too close for a shot: back from it, 22 m off (from a flying one, 30
+			// m on the map: it comes down under it); farther: toward it
+			const bool flies = Flies(pTarget);
+			const bool tooClose = flies ? Dist2D(at, pos) < FALL_FRIEND + 3.0f : d < LAW_NEAR + 3.0f;
+			if (s_heavy.spot.IsZero() && now >= s_heavy.selectAt)
+			{
+				// a place with a line to it (by the leader, round it), else back
+				// from it when too close, else straight toward it (the search
+				// again in 2 s)
+				s_heavy.selectAt = now + 2.0f;
+				Vec3 place;
+				if (ShotPlace(pMe, pos, pTarget, place))
+				{
+					s_heavy.spot = place;
+					Event("goes to %s for a shot at %s (%.0f m from it)", Vec(place).c_str(), name, place.GetDistance(at));
+				}
+				else if (tooClose)
+					s_heavy.spot = AwayFrom(pos, at, flies ? 30.0f : 22.0f);
+			}
+			const bool back = !s_heavy.spot.IsZero();
+			if (back ? MoveTo(pMe, s_heavy.spot, 0.6f, true, false, "") : MoveTo(pMe, at, flies ? 30.0f : 20.0f, true, false, ""))
+			{
+				// (there: a look from right here first, the last one was up to
+				// 0.4 s ago; none: that place is remembered, another one next time)
+				if (d >= LAW_NEAR && d <= 150.0f && LawShot(pMe, eye, pos, pTarget, s_heavy.aimIndex, s_heavy.aim, s_heavy.impact))
+				{
+					Event("has a shot at %s from here (%.0f m)", name, d);
+					HeavyPhase(2);
+					return true;
+				}
+				if (back)
+				{
+					SBadPlace b = { s_heavy.target, s_heavy.spot, now };
+					s_badPlaces.push_back(b);
+					while (s_badPlaces.size() > 16)
+						s_badPlaces.erase(s_badPlaces.begin());
+					// (another place, up to three a job, before C4)
+					if (++s_heavy.placeTries < 3)
+					{
+						s_heavy.spot.zero();
+						s_heavy.selectAt = 0.0f;
+						return true;
+					}
+				}
+				// there and no shot (a wall, the ground between): C4 when it can
+				// (not told the LAW only)
+				if (s_heavy.jobKind != 1 && C4Usable(pMe) && HeavyKind(pTarget)->c4 && !flies && StandsStill(pTarget))
+				{
+					Event("no shot at %s from %.0f m: plants C4 instead", name, d);
+					HeavyPhase(11);
+					return true;
+				}
+				Event("no shot at %s from %.0f m: leaves it a while", name, d);
+				s_heavyNoLine[s_heavy.target] = now + 30.0f;
+				HeavyOver(pMe, 2.0f);
+				return false;
+			}
+			s_bot.doing.Format("going for a shot at %s with the LAW (%.0f m)", name, d);
+			return true;
+		}
+		IItem* pLaw = s_heavy.phase >= 2 && s_heavy.phase <= 5 ? ItemOf(pMe, "LAW") : 0;
+		if (s_heavy.phase == 2)
+		{
+			if (!pLaw || Rockets(pMe) <= 0 || now - s_heavy.phaseAt > 5.0f || underFire)
+			{
+				Event("no LAW shot at %s: %s", name, !pLaw || Rockets(pMe) <= 0 ? "no rockets" : underFire ? "under fire" : "it would not come out");
+				HeavyOver(pMe, underFire ? 6.0f : 3.0f);
+				return false;
+			}
+			s_ctl.moveDir.zero();
+			LookAt(eye, s_heavy.aim, 4.0f);
+			if (pMe->GetCurrentItem() != pLaw)
+			{
+				if (now >= s_heavy.selectAt)
+				{
+					pMe->SelectItemByName("LAW", true);
+					s_heavy.selectAt = now + 1.5f;
+				}
+			}
+			else if (!static_cast<CItem*>(pLaw)->IsBusy())
+			{
+				const int index = s_heavy.aimIndex;
+				const Vec3 aim = s_heavy.aim, impact = s_heavy.impact;
+				HeavyPhase(3);
+				s_heavy.aimIndex = index;
+				s_heavy.aim = aim;
+				s_heavy.impact = impact;
+			}
+			s_bot.doing.Format("taking out the LAW for %s", name);
+			return true;
+		}
+		if (s_heavy.phase == 3)
+		{
+			if (!pLaw || Rockets(pMe) <= 0)
+			{
+				Event("no rockets left for %s", name);
+				HeavyOver(pMe, 2.0f);
+				return false;
+			}
+			if (pMe->GetCurrentItem() != pLaw)
+			{
+				HeavyPhase(2);
+				return true;
+			}
+			const bool waiting = s_heavy.waitSince >= 0.0f;
+			const bool foeSeen = pFoe && now - s_bot.enemySeenAt < 1.0f && pFoe->GetLinkedVehicle() != pTarget
+				&& pFoe->GetEntity()->GetWorldPos().GetDistance(pos) < 80.0f;
+			if (underFire || (waiting && foeSeen))
+			{
+				if (waiting && !underFire)
+					s_heavyNoLine[s_heavy.target] = now + 20.0f;
+				Event("no LAW shot at %s for now: %s", name, underFire ? "under fire" : "an enemy in sight while it waits");
+				HeavyOver(pMe, 6.0f);
+				return false;
+			}
+			s_ctl.moveDir.zero();
+			s_ctl.crouch = false;
+			s_ctl.prone = false;
+			s_bot.zoomWant = true;
+			IFireMode* pMode = FireModeOf(pLaw);
+			if (now >= s_heavy.checkAt)
+			{
+				s_heavy.checkAt = now + 0.2f;
+				// the vehicle moves: the aim with it; a line from the eyes and
+				// from where the rocket leaves the launcher
+				int index = 0;
+				Vec3 aim, impact;
+				bool clear = LawShot(pMe, eye, pos, pTarget, index, aim, impact);
+				if (clear && pMode)
+				{
+					const Vec3 muzzle = pMode->GetFiringPos(aim);
+					Vec3 fromMuzzle;
+					if (muzzle.GetDistance(eye) < 2.0f && !RocketReaches(pMe, muzzle, pTarget, aim, fromMuzzle))
+						clear = false;
+				}
+				if (clear)
+				{
+					s_heavy.clearAt = now;
+					s_heavy.aimIndex = index;
+					s_heavy.aim = aim;
+					s_heavy.impact = impact;
+				}
+				// nobody of its own close to where it goes off, nor by the
+				// vehicle (it blows up), nor under a flying one (it comes down)
+				IActor* pFriend = FriendNear(pMe, s_heavy.impact, LAW_FRIEND);
+				if (!pFriend)
+					pFriend = FriendNear(pMe, at, LAW_FRIEND);
+				if (!pFriend && Flies(pTarget))
+					pFriend = FriendNear(pMe, at, FALL_FRIEND, true);
+				if (pFriend)
+				{
+					if (s_heavy.waitSince < 0.0f)
+						s_heavy.waitSince = now;
+					AskToStepAway(pMe, pFriend, pTarget, false);
+				}
+				else
+					s_heavy.waitSince = -1.0f;
+			}
+			LookAt(eye, s_heavy.aim, 5.0f);
+			if (s_heavy.waitSince >= 0.0f && now - s_heavy.waitSince > 30.0f)
+			{
+				Event("leaves %s for now: waited 30 s for its own to step away from it", name);
+				s_heavyNoLine[s_heavy.target] = now + 30.0f;
+				HeavyOver(pMe, 5.0f);
+				return false;
+			}
+			if (now - s_heavy.clearAt > 2.0f || now - s_heavy.phaseAt > 45.0f)
+			{
+				Event("no shot at %s any more", name);
+				s_heavyNoLine[s_heavy.target] = now + 10.0f;
+				HeavyOver(pMe, 2.0f);
+				return false;
+			}
+			float yaw, pitch;
+			ViewAngles(pMe, yaw, pitch);
+			const float off = fabsf(Wrap(s_ctl.yaw - yaw)) + fabsf(s_ctl.pitch - pitch);
+			IWeapon* pWeapon = pLaw->GetIWeapon();
+			// (in the sights: no spread; not coming in 2.5 s, without)
+			const bool sights = (pWeapon->IsZoomed() && !pWeapon->IsZooming()) || now - s_heavy.phaseAt > 2.5f;
+			const bool ready = s_heavy.waitSince < 0.0f && now - s_heavy.clearAt < 0.3f && off < 0.025f && sights && pMode && pMode->CanFire()
+				&& !static_cast<CItem*>(pLaw)->IsBusy();
+			if (!ready)
+				s_heavy.steadySince = -1.0f;
+			else if (s_heavy.steadySince < 0.0f)
+				s_heavy.steadySince = now;
+			else if (now - s_heavy.steadySince > 0.25f)
+			{
+				Fire(pMe, true);
+				++s_heavy.fired;
+				s_heavy.firedAt = now;
+				s_heavy.flight = s_heavy.impact.GetDistance(eye) / 70.0f + 0.5f;
+				Event("fires the LAW at %s (%.0f m, %d rocket(s) left after it)", name, s_heavy.impact.GetDistance(eye), Rockets(pMe) - 1);
+				CryLogAlways("[CoopAgent] LAW fired at %s: aimed at %s, to hit at %s, from %s", name, Vec(s_heavy.aim).c_str(), Vec(s_heavy.impact).c_str(), Vec(eye).c_str());
+				const int index = s_heavy.aimIndex;
+				HeavyPhase(4);
+				s_heavy.aimIndex = index;
+				return true;
+			}
+			if (s_heavy.waitSince >= 0.0f)
+				s_bot.doing.Format("waiting to fire the LAW at %s: one of its own is close to it", name);
+			else
+				s_bot.doing.Format("aiming the LAW at %s (%.0f m)", name, d);
+			return true;
+		}
+		if (s_heavy.phase == 4)
+		{
+			// the rocket follows the eyes (the owner's view guides it while the
+			// LAW is in hand): kept on the vehicle as it moves on
+			s_ctl.moveDir.zero();
+			s_bot.zoomWant = true;
+			Vec3 aims[2];
+			VehicleAims(pTarget, aims);
+			LookAt(eye, aims[s_heavy.aimIndex & 1], 8.0f);
+			if (now - s_heavy.phaseAt > s_heavy.flight)
+				HeavyPhase(5);
+			s_bot.doing.Format("guiding the rocket to %s", name);
+			return true;
+		}
+		if (s_heavy.phase == 5)
+		{
+			s_ctl.moveDir.zero();
+			s_bot.zoomWant = pLaw != 0;
+			// (the host's word of its end comes a moment later; its blast at
+			// the vehicle tells a hit - the damage never reaches this game)
+			if (now - s_heavy.phaseAt < 1.5f)
+				return true;
+			const bool hit = OwnBlastAt(pTarget, s_heavy.firedAt);
+			if (hit)
+				++s_rocketsIn[s_heavy.target];
+			else
+				++s_heavy.misses;
+			Event(hit ? "the rocket hit %s (%d more for it)" : "the rocket missed %s (%d more for it)", name, RocketsFor(pTarget));
+			const int rockets = Rockets(pMe);
+			// (a flying one going down fast: it falls, no rocket after it)
+			pe_status_dynamics dyn;
+			IPhysicalEntity* pPhys = pTarget->GetEntity()->GetPhysics();
+			const bool falling = Flies(pTarget) && pPhys && pPhys->GetStatus(&dyn) && dyn.v.z < -4.0f;
+			if (rockets > 0 && !falling && s_heavy.misses < 2 && s_heavy.fired < 5 && (rockets >= RocketsFor(pTarget) || objective || s_heavy.told))
+			{
+				HeavyPhase(pLaw && pMe->GetCurrentItem() == pLaw ? 3 : 2);
+				return true;
+			}
+			if (s_heavy.misses >= 2)
+				s_heavyNoLine[s_heavy.target] = now + 20.0f;
+			HeavyOver(pMe, 2.0f);
+			return false;
+		}
+
+		// ---- C4: its charges, and the nearest of them (from where it stands)
+		std::vector<Vec3> charges;
+		OwnCharges(pMe, charges);
+		float nearest = -1.0f;
+		for (size_t i = 0; i < charges.size(); ++i)
+			if (nearest < 0.0f || charges[i].GetDistance(pos) < nearest)
+				nearest = charges[i].GetDistance(pos);
+		if (s_heavy.phase == 11)
+		{
+			if (!C4Usable(pMe) || !StandsStill(pTarget) || underFire || foeClose || now - s_heavy.phaseAt > 45.0f)
+			{
+				Event("no C4 on %s: %s (C4 %d, charges %d)", name, Charges(pMe) <= 0 ? "none left" : !StandsStill(pTarget) ? "it drives" : underFire ? "under fire on the way"
+					: foeClose ? "an enemy close" : "could not get to it in 45 s", ItemOf(pMe, "C4") ? 1 : 0, Charges(pMe));
+				if (now - s_heavy.phaseAt > 45.0f)
+					s_heavyNoLine[s_heavy.target] = now + 30.0f;
+				HeavyOver(pMe, underFire || foeClose ? 6.0f : 3.0f);
+				return false;
+			}
+			Vec3 hull;
+			if (HullPoint(pMe, pos, pTarget, hull) && Dist2D(hull, pos) < 1.9f)
+			{
+				HeavyPhase(12);
+				s_heavy.spot = hull;
+				return true;
+			}
+			MoveTo(pMe, at, 1.2f, d > 12.0f, false, "");
+			s_bot.doing.Format("going to %s with C4 (%.0f m)", name, d);
+			return true;
+		}
+		if (s_heavy.phase == 12 || s_heavy.phase == 13)
+		{
+			IItem* pC4 = ItemOf(pMe, "C4");
+			s_ctl.moveDir.zero();
+			Vec3 hull;
+			if (HullPoint(pMe, pos, pTarget, hull))
+				s_heavy.spot = hull;
+			if (!s_heavy.spot.IsZero())
+				LookAt(eye, s_heavy.spot, 5.0f);
+			// a charge thrown: stuck on it a moment later? (the server sticks
+			// it; the last one away, the game takes out the detonator itself)
+			if (s_heavy.pressedAt >= 0.0f)
+			{
+				if (now - s_heavy.pressedAt < 1.2f)
+				{
+					s_bot.doing.Format("planting C4 on %s", name);
+					return true;
+				}
+				s_heavy.pressedAt = -1.0f;
+				const int on = ChargesOn(pMe, pTarget);
+				if (on > s_heavy.planted)
+				{
+					s_heavy.planted = on;
+					s_heavy.plantedOn = s_heavy.target;
+					s_heavy.plantedAt = now;
+					Event("planted C4 on %s (%d on it): away from it now", name, on);
+					HeavyPhase(14);
+					return true;
+				}
+				if (s_heavy.tries >= 3 || Charges(pMe) <= 0)
+				{
+					Event("no C4 on %s: it did not stick (%d tries, %d charges left)", name, s_heavy.tries, Charges(pMe));
+					s_heavyNoLine[s_heavy.target] = now + 30.0f;
+					HeavyOver(pMe, 3.0f);
+					return false;
+				}
+				s_heavy.phase = 12;
+				s_heavy.phaseAt = now;
+			}
+			if (!pC4 || Charges(pMe) <= 0 || now - s_heavy.phaseAt > 8.0f)
+			{
+				Event("no C4 on %s: %s (C4 %d, charges %d, %.1f s)", name, !pC4 || Charges(pMe) <= 0 ? "none left" : "it would not come out", pC4 ? 1 : 0, Charges(pMe),
+					now - s_heavy.phaseAt);
+				s_heavyNoLine[s_heavy.target] = now + 30.0f;
+				HeavyOver(pMe, 3.0f);
+				return false;
+			}
+			if (pMe->GetCurrentItem() != pC4 || static_cast<CItem*>(pC4)->IsBusy())
+			{
+				if (pMe->GetCurrentItem() != pC4 && now >= s_heavy.selectAt)
+				{
+					pMe->SelectItemByName("C4", true);
+					s_heavy.selectAt = now + 1.5f;
+				}
+				s_heavy.phase = 12;
+				s_bot.doing.Format("taking out C4 for %s", name);
+				return true;
+			}
+			// (not one that drove off, nor from away from it)
+			if (!StandsStill(pTarget) || s_heavy.spot.IsZero() || Dist2D(s_heavy.spot, pos) > 2.3f)
+			{
+				if (!StandsStill(pTarget))
+				{
+					Event("no C4 on %s: it drives", name);
+					HeavyOver(pMe, 3.0f);
+					return false;
+				}
+				HeavyPhase(11);
+				return true;
+			}
+			// planting: looking at the hull, the key once
+			s_heavy.phase = 13;
+			float yaw, pitch;
+			ViewAngles(pMe, yaw, pitch);
+			const float off = fabsf(Wrap(s_ctl.yaw - yaw)) + fabsf(s_ctl.pitch - pitch);
+			IFireMode* pMode = FireModeOf(pC4);
+			if (!s_heavy.spot.IsZero() && off < 0.06f && pMode && pMode->CanFire())
+			{
+				Fire(pMe, true);
+				s_heavy.pressedAt = now;
+				++s_heavy.tries;
+			}
+			s_bot.doing.Format("planting C4 on %s", name);
+			return true;
+		}
+		// (from here on: from its charges; none known any more - gone off,
+		// or taken away - nothing to set off)
+		const float fromCharges = nearest >= 0.0f ? nearest : d;
+		if (s_heavy.phase == 14)
+		{
+			// away from it: 22 m from the vehicle, on the side of the one it
+			// follows when that is away too; far enough from every charge
+			if (s_heavy.spot.IsZero())
+				s_heavy.spot = AwayFrom(pos, at, 22.0f);
+			if (fromCharges >= C4_AWAY || (now - s_heavy.phaseAt > 25.0f && fromCharges >= C4_LEAST))
+			{
+				HeavyPhase(15);
+				return true;
+			}
+			if (now - s_heavy.phaseAt > 40.0f)
+			{
+				Event("could not get far enough from the C4 on %s (%.0f m): later", name, fromCharges);
+				s_heavyNoLine[s_heavy.target] = now + 20.0f;
+				HeavyOver(pMe, 5.0f);
+				return false;
+			}
+			MoveTo(pMe, s_heavy.spot, 1.5f, true, false, "");
+			s_bot.doing.Format("getting away from the C4 on %s (%.0f m)", name, fromCharges);
+			return true;
+		}
+		if (s_heavy.phase == 15)
+		{
+			s_ctl.moveDir.zero();
+			// still far enough (the vehicle may have come closer)
+			if (fromCharges < C4_LEAST)
+			{
+				HeavyPhase(14);
+				return true;
+			}
+			// nobody of its own close to a charge or to the vehicle
+			IActor* pFriend = FriendNear(pMe, at, C4_FRIEND);
+			for (size_t i = 0; i < charges.size() && !pFriend; ++i)
+				pFriend = FriendNear(pMe, charges[i], C4_FRIEND);
+			if (pFriend)
+			{
+				if (s_heavy.waitSince < 0.0f)
+					s_heavy.waitSince = now;
+				AskToStepAway(pMe, pFriend, pTarget, true);
+				s_heavy.phaseAt = now;    // (the detonator's time counts from when it may)
+				if (foeClose || underFire || now - s_heavy.waitSince > 60.0f)
+				{
+					Event("leaves the C4 on %s for now: %s", name, foeClose || underFire ? "a fight on" : "waited a minute for its own to step away");
+					s_heavyNoLine[s_heavy.target] = now + (foeClose || underFire ? 20.0f : 40.0f);
+					HeavyOver(pMe, foeClose || underFire ? 6.0f : 10.0f);
+					return false;
+				}
+				s_bot.doing.Format("waiting to set off the C4 on %s: one of its own is close to it", name);
+				return true;
+			}
+			s_heavy.waitSince = -1.0f;
+			// (the detonator sets off all of its charges: none of them on a
+			// vehicle the players took)
+			if (IVehicle* pOurs = ChargeOnOurs(charges, pTarget))
+			{
+				Event("does not set off its C4: a charge of its sits on %s, a vehicle of the players'", pOurs->GetEntity()->GetName());
+				s_heavyNoLine[s_heavy.target] = now + 60.0f;
+				HeavyOver(pMe, 10.0f);
+				return false;
+			}
+			IItem* pDetonator = ItemOf(pMe, "Detonator");
+			if (!pDetonator || now - s_heavy.phaseAt > 6.0f)
+			{
+				Event("cannot set off the C4 on %s: %s", name, pDetonator ? "the detonator would not come out" : "no detonator");
+				s_heavyNoLine[s_heavy.target] = now + 20.0f;
+				HeavyOver(pMe, 5.0f);
+				return false;
+			}
+			if (pMe->GetCurrentItem() != pDetonator)
+			{
+				if (now >= s_heavy.selectAt)
+				{
+					pMe->SelectItemByName("Detonator", true);
+					s_heavy.selectAt = now + 1.5f;
+				}
+			}
+			else if (!static_cast<CItem*>(pDetonator)->IsBusy() && FireModeOf(pDetonator) && FireModeOf(pDetonator)->CanFire())
+			{
+				Fire(pMe, true);
+				Event("sets off the C4 on %s (%.0f m off)", name, fromCharges);
+				HeavyPhase(16);
+				return true;
+			}
+			s_bot.doing.Format("setting off the C4 on %s", name);
+			return true;
+		}
+		if (s_heavy.phase == 16)
+		{
+			s_ctl.moveDir.zero();
+			if (now - s_heavy.phaseAt > 2.5f)
+			{
+				Event("the C4 went off: %s still stands", name);
+				s_heavy.plantedOn = 0;
+				HeavyOver(pMe, 3.0f);
+				return false;
+			}
+			return true;
+		}
+		HeavyOver(pMe, 1.0f);
+		return false;
+	}
+
+	// ------------------------------------------------------------------
+	// the leader up on something it cannot walk onto: a hut's roof, a van's,
+	// a container, a building he got onto with a strength jump. It went for
+	// his feet: the host's way ended with a step 3 m up the hut's wall, its own
+	// squares saw only the ground under the roof; round the hut and to and fro
+	// along its wall, no climb (LedgeAhead looks 2.8 m up at most and never at
+	// a vehicle) - the user's game of 2026-10-26, Nomad on the forest
+	// village's canopy 3-4 m up: "he tries to get to me from below and
+	// thrashes about". Now: a take-off below an edge of what he stands on and
+	// up with the strength jump (it lifts the feet 4.7 m); stairs or a ramp up
+	// there: the walk as before; no edge it can climb, or a fight on: a spot
+	// below in his sight, and it stands there
+	const float UP_ENTER = 1.4f, UP_LEAVE = 1.0f;
+	bool SolidBetween(const Vec3& a, const Vec3& b, IPhysicalEntity** pSkip, int nSkip, int mode);
+	struct SUp
+	{
+		bool on;                // he is up there
+		bool haveTakeoff, haveHold, climbing, over;
+		float seenAt;           // he stood on it last then (on his hops up there the state stays a moment)
+		float searchedAt;       // the edges looked at then
+		float walkUntil;        // a walk up to him found: followed as ever till then
+		float rise;             // the edge over the take-off
+		Vec3 feet;              // where he stood when it looked
+		Vec3 takeoff, dir, edge, hold;
+		string what;            // what he stands on (the log)
+		string told;            // what it said of it last
+		std::vector<std::pair<Vec3, float> > bad;   // take-offs and spots that did not work, then
+		Vec3 wayGoal, wayEnd;   // the host's last way: to where, its point before that (OnPath; the follow uses it up)
+		float wayAt;
+		SUp(): on(false), haveTakeoff(false), haveHold(false), climbing(false), over(false), seenAt(-100), searchedAt(-100), walkUntil(-100), rise(0),
+			feet(ZERO), takeoff(ZERO), dir(ZERO), edge(ZERO), hold(ZERO), wayGoal(ZERO), wayEnd(ZERO), wayAt(-100) {}
+	} s_up;
+
+	bool UpBad(const Vec3& at)
+	{
+		for (size_t i = 0; i < s_up.bad.size(); ++i)
+			if (Now() - s_up.bad[i].second < 60.0f && Dist2D(at, s_up.bad[i].first) < 2.0f)
+				return true;
+		return false;
+	}
+
+	void UpBadAdd(const Vec3& at)
+	{
+		s_up.bad.push_back(std::make_pair(at, Now()));
+		while (s_up.bad.size() > 8)
+			s_up.bad.erase(s_up.bad.begin());
+	}
+
+	// what one stands on: a ray from the feet down (the level, vehicles);
+	// false: nothing within a metre (in the air)
+	bool StandsOn(IActor* pActor, IPhysicalEntity* pAlsoSkip, ray_hit& hit)
+	{
+		IPhysicalEntity* skip[3];
+		int n = 0;
+		if (IPhysicalEntity* p = pActor->GetEntity()->GetPhysics())
+			skip[n++] = p;
+		if (pAlsoSkip)
+			skip[n++] = pAlsoSkip;
+		if (s_heldPhys)
+			skip[n++] = s_heldPhys;
+		return gEnv->pPhysicalWorld->RayWorldIntersection(pActor->GetEntity()->GetWorldPos() + Vec3(0, 0, 0.4f), Vec3(0, 0, -1.2f),
+			ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid, WALK_GEOM, &hit, 1, skip, n) > 0;
+	}
+
+	// it stands up on something too, no ground (a roof, a van): a metre and
+	// more over the terrain there
+	bool UpOnSomething(CPlayer* pMe, IActor* pOther, const Vec3& pos)
+	{
+		ray_hit mine;
+		return StandsOn(pMe, pOther->GetEntity()->GetPhysics(), mine) && !mine.bTerrain
+			&& pos.z - gEnv->p3DEngine->GetTerrainElevation(pos.x, pos.y) >= 1.0f;
+	}
+
+	// he stands up on something that is no ground (not a bank, a hill: those
+	// MoveTo climbs), nothing over him (not upstairs indoors: the stairs are
+	// the way), a vehicle only one parked on land with nobody in it, it is
+	// not up there with him, and the host's way does not walk up to him
+	bool LeaderUp(CPlayer* pMe, const Vec3& pos, IActor* pLeader)
+	{
+		const float now = Now();
+		const Vec3 feet = pLeader->GetEntity()->GetWorldPos();
+		if (pLeader->GetLinkedVehicle() || pMe->GetLinkedVehicle() || Dist2D(feet, pos) > (s_up.on ? 24.0f : 20.0f)
+			|| feet.z - pos.z < (s_up.on ? UP_LEAVE : UP_ENTER))
+			return false;
+		ray_hit under;
+		if (!StandsOn(pLeader, pMe->GetEntity()->GetPhysics(), under))
+			return s_up.on && now - s_up.seenAt < 1.5f;
+		if (under.bTerrain || (under.pCollider && under.pCollider->GetType() == PE_ARTICULATED)
+			|| feet.z - gEnv->p3DEngine->GetTerrainElevation(feet.x, feet.y) < 1.0f)
+			return false;
+		IEntity* pUnder = under.pCollider ? gEnv->pEntitySystem->GetEntityFromPhysics(under.pCollider) : 0;
+		IVehicle* pCar = pUnder ? g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle(pUnder->GetId()) : 0;
+		if (pCar)
+		{
+			IVehicleMovement* pMovement = pCar->GetMovement();
+			if (!pMovement || (pMovement->GetMovementType() != IVehicleMovement::eVMT_Land && pMovement->GetMovementType() != IVehicleMovement::eVMT_Amphibious)
+				|| !StandsStill(pCar) || Wrecked(pCar) || CrewHostile(pCar) || HasPlayer(pCar))
+				return false;
+		}
+		ray_hit over;
+		if (gEnv->pPhysicalWorld->RayWorldIntersection(feet + Vec3(0, 0, 2.0f), Vec3(0, 0, 6.0f), ent_static, WALK_GEOM, &over, 1) > 0)
+			return false;
+		// (up there with him: a hut is one brush, floor, walls and roof - the
+		// same thing under both says nothing)
+		if (Dist2D(pos, feet) <= 8.0f && UpOnSomething(pMe, pLeader, pos))
+			return false;
+		// (the host's way walks up to him: stairs, a ramp)
+		if (now - s_up.wayAt < 12.0f && Dist2D(s_up.wayGoal, feet) < 1.5f && fabsf(s_up.wayEnd.z - feet.z) < 1.0f && Dist2D(s_up.wayEnd, feet) < 3.0f)
+			return false;
+		s_up.seenAt = now;
+		s_up.what = pCar ? string(pCar->GetEntity()->GetName()) : under.pCollider && under.pCollider->GetType() == PE_STATIC ? string("something static")
+			: pUnder ? string(pUnder->GetName()) : string("something");
+		return true;
+	}
+
+	// how it gets up to him: 0 no way it knows, 1 a climb (the nearest and
+	// lowest edge of what he stands on with the ground below it at its own
+	// height: takeoff, dir to the edge, rise, over: an eave over the
+	// take-off), 2 a walk (his floor goes down to its own in steps it takes:
+	// stairs, a ramp, a roof's low side)
+	int FindWayUp(CPlayer* pMe, const Vec3& pos, IActor* pLeader)
+	{
+		const Vec3 feet = pLeader->GetEntity()->GetWorldPos();
+		IPhysicalEntity* skip[2];
+		int n = 0;
+		if (IPhysicalEntity* p = pMe->GetEntity()->GetPhysics())
+			skip[n++] = p;
+		if (IPhysicalEntity* p = pLeader->GetEntity()->GetPhysics())
+			skip[n++] = p;
+		const int ents = ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid;
+		const float toMe = atan2f(pos.y - feet.y, pos.x - feet.x);
+		float best = 1e9f;
+		int found = 0;
+		for (int k = 0; k < 16; ++k)
+		{
+			// (the way toward it first, then to either side)
+			const float a = toMe + ((k & 1) ? 1.0f : -1.0f) * (float)((k + 1) / 2) * gf_PI2 / 16.0f;
+			const Vec3 d(cosf(a), sinf(a), 0.0f);
+			Vec3 last = feet;
+			for (int s = 1; s <= 24; ++s)
+			{
+				const Vec3 at = feet + d * (0.5f * (float)s);
+				const float top = last.z + 1.5f;
+				ray_hit hit;
+				if (!gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(at.x, at.y, top), Vec3(0, 0, pos.z - 2.0f - top), ents, WALK_GEOM, &hit, 1, skip, n))
+					break;
+				const float dz = hit.pt.z - last.z;
+				if (dz > 0.5f)
+					break;          // (a wall, a parapet)
+				if (dz >= -0.5f)
+				{
+					// (still his floor, a slope, a stair: down at its own height,
+					// a walk)
+					last = hit.pt;
+					if (fabsf(last.z - pos.z) < 0.6f)
+						return 2;
+					continue;
+				}
+				if (dz > -1.0f)
+					break;          // (a step down to another level: not this way)
+				// an edge; the ground below it about at its own height, out of
+				// the water
+				const Vec3 g = hit.pt;
+				const float rise = last.z - g.z;
+				const float water = gEnv->p3DEngine->GetWaterLevel(&g);
+				if (fabsf(g.z - pos.z) > 1.0f || hit.n.z < 0.7f || rise < 1.0f || (water > WATER_LEVEL_UNKNOWN && water > g.z + 0.3f))
+					break;
+				// the edge's lip (a ray at its height back toward him) and a wall
+				// under it (at the waist); no wall under the lip, or one well
+				// back from it: an eave, a canopy on posts
+				ray_hit lip, face;
+				const bool haveLip = gEnv->pPhysicalWorld->RayWorldIntersection(g + Vec3(0, 0, rise - 0.25f), -d * 1.0f, ents, WALK_GEOM, &lip, 1, skip, n) > 0;
+				const bool haveFace = gEnv->pPhysicalWorld->RayWorldIntersection(g + Vec3(0, 0, 1.0f), -d * 1.5f, ents, WALK_GEOM, &face, 1, skip, n) > 0;
+				const float lipDist = haveLip ? lip.dist : 0.25f;
+				const bool eave = !haveFace || face.dist - lipDist > 0.35f;
+				// (the jump lifts the feet 4.7 m; on over an eave it has less of it)
+				if (rise > (eave ? 3.6f : 4.0f))
+					break;
+				// the take-off 0.6 m out from the lip, room over its head there
+				// and a little toward it (it goes straight up), room for it on top
+				Vec3 off(ZERO);
+				bool ok = false;
+				for (int o = 0; o < 3 && !ok; ++o)
+				{
+					const Vec3 q = g + d * (0.6f - lipDist + 0.5f * (float)o);
+					ray_hit gr;
+					if (!gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(q.x, q.y, g.z + 1.0f), Vec3(0, 0, -2.0f), ents, WALK_GEOM, &gr, 1, skip, n)
+						|| fabsf(gr.pt.z - g.z) > 0.4f)
+						break;
+					const float up = last.z - gr.pt.z;
+					ok = up <= (eave ? 3.6f : 4.0f) && HeadRoom(pMe, gr.pt, up + 0.3f) && HeadRoom(pMe, gr.pt - d * 0.45f, up + 0.5f);
+					if (ok)
+						off = gr.pt;
+				}
+				if (!ok)
+					break;
+				ray_hit room;
+				if (gEnv->pPhysicalWorld->RayWorldIntersection(last + Vec3(0, 0, 0.1f), Vec3(0, 0, 1.9f), ents, WALK_GEOM, &room, 1, skip, n))
+					break;
+				primitives::sphere ball;
+				ball.center = off + Vec3(0, 0, 1.0f);
+				ball.r = 0.3f;
+				if (gEnv->pPhysicalWorld->PrimitiveWorldIntersection(ball.type, &ball, Vec3(ZERO), ents, 0, 0, WALK_GEOM, 0, 0, 0, skip, n) > 0.0f || UpBad(off))
+					break;
+				const float score = Dist2D(pos, off) + 2.0f * rise;
+				if (score < best)
+				{
+					best = score;
+					found = 1;
+					s_up.takeoff = off;
+					s_up.dir = -d;
+					s_up.edge = last;
+					s_up.rise = last.z - off.z;
+					s_up.over = eave;
+				}
+				break;
+			}
+		}
+		return found;
+	}
+
+	// a spot below him in his sight, out from under what he stands on, 4-11 m
+	// from him (6 m best), near where it is now - where it stands, when that
+	// is one; none: where it stands
+	void FindHold(CPlayer* pMe, const Vec3& pos, IActor* pLeader)
+	{
+		const Vec3 feet = pLeader->GetEntity()->GetWorldPos();
+		IPhysicalEntity* skip[2];
+		int n = 0;
+		if (IPhysicalEntity* p = pMe->GetEntity()->GetPhysics())
+			skip[n++] = p;
+		if (IPhysicalEntity* p = pLeader->GetEntity()->GetPhysics())
+			skip[n++] = p;
+		s_up.haveHold = true;
+		s_up.hold = pos;
+		const float here = Dist2D(pos, feet);
+		if (here >= 3.0f && here <= 12.0f && HeadRoom(pMe, pos, 0.5f) && !SolidBetween(pos + Vec3(0, 0, 1.6f), feet + Vec3(0, 0, 1.2f), skip, n, eT_See))
+			return;
+		const int ents = ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid;
+		static const float s_rings[] = { 4.0f, 6.0f, 8.0f, 11.0f };
+		float best = 1e9f;
+		for (int r = 0; r < 4; ++r)
+			for (int k = 0; k < 16; ++k)
+			{
+				const float a = (float)k * gf_PI2 / 16.0f;
+				const Vec3 at = feet + Vec3(cosf(a), sinf(a), 0.0f) * s_rings[r];
+				ray_hit hit;
+				if (!gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(at.x, at.y, feet.z + 1.0f), Vec3(0, 0, pos.z - 3.0f - feet.z), ents, WALK_GEOM, &hit, 1, skip, n))
+					continue;
+				const float water = gEnv->p3DEngine->GetWaterLevel(&hit.pt);
+				if (hit.pt.z > feet.z - 1.0f || fabsf(hit.pt.z - pos.z) > 1.5f || hit.n.z < 0.7f || !HeadRoom(pMe, hit.pt, 0.5f)
+					|| (water > WATER_LEVEL_UNKNOWN && water > hit.pt.z + 0.3f))
+					continue;
+				const float score = Dist2D(pos, hit.pt) + 1.5f * fabsf(s_rings[r] - 6.0f)
+					+ (SolidBetween(hit.pt + Vec3(0, 0, 1.6f), feet + Vec3(0, 0, 1.2f), skip, n, eT_See) ? 8.0f : 0.0f) + (UpBad(hit.pt) ? 100.0f : 0.0f);
+				if (score < best)
+				{
+					best = score;
+					s_up.hold = hit.pt;
+				}
+			}
+	}
+
+	// it up on something, he down on the ground: off the edge toward him
+	// (its squares never step down more than half a metre)
+	bool DropToHim(CPlayer* pMe, const Vec3& pos, IActor* pLeader, bool aiming)
+	{
+		const Vec3 feet = pLeader->GetEntity()->GetWorldPos();
+		// (a way down not taken in 8 s - a railing at the edge, a wall: the
+		// follow as before a while)
+		static float s_since = -100.0f, s_seen = -100.0f, s_offUntil = -100.0f;
+		if (Now() < s_offUntil)
+			return false;
+		const bool threatened = Now() - s_bot.hitAt < 6.0f || s_bot.retreating || (s_bot.enemy && Now() - s_bot.enemySeenAt < 8.0f);
+		if (pMe->GetLinkedVehicle() || pLeader->GetLinkedVehicle() || pos.z - feet.z < 1.2f || Dist2D(pos, feet) > 25.0f || s_bot.climbUntil > 0.0f
+			|| threatened || !UpOnSomething(pMe, pLeader, pos) || feet.z - gEnv->p3DEngine->GetTerrainElevation(feet.x, feet.y) > 1.0f)
+			return false;
+		if (Now() - s_seen > 1.0f)
+			s_since = Now();
+		s_seen = Now();
+		if (Now() - s_since > 8.0f)
+		{
+			Event("no way down off what it stands on to %s: follows him as it can", pLeader->GetEntity()->GetName());
+			s_offUntil = Now() + 20.0f;
+			return false;
+		}
+		IPhysicalEntity* pSelf = pMe->GetEntity()->GetPhysics();
+		const int ents = ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid;
+		Vec3 toHim = feet - pos;
+		toHim.z = 0.0f;
+		toHim.NormalizeSafe(Vec3(0, 1, 0));
+		static const float s_turns[] = { 0.0f, 0.52f, -0.52f, 1.05f, -1.05f };
+		for (int k = 0; k < 5; ++k)
+		{
+			const float c = cosf(s_turns[k]), sn = sinf(s_turns[k]);
+			const Vec3 d(toHim.x * c - toHim.y * sn, toHim.x * sn + toHim.y * c, 0.0f);
+			float floorZ = pos.z;
+			for (int s = 1; s <= 16; ++s)
+			{
+				const Vec3 at = pos + d * (0.5f * (float)s);
+				ray_hit hit;
+				if (!gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(at.x, at.y, floorZ + 1.0f), Vec3(0, 0, -6.0f), ents, WALK_GEOM, &hit, 1, &pSelf, pSelf ? 1 : 0))
+					break;
+				const float dz = hit.pt.z - floorZ;
+				if (dz > 0.45f)
+					break;
+				if (dz >= -0.45f)
+				{
+					floorZ = hit.pt.z;
+					// (stairs, a ramp down to him that way: its squares walk it)
+					if (fabsf(floorZ - feet.z) < 0.5f)
+						return false;
+					continue;
+				}
+				// (no deeper than 3.2 m: the fall hurts from 8 m/s on)
+				const float water = gEnv->p3DEngine->GetWaterLevel(&hit.pt);
+				if (dz < -3.2f || fabsf(hit.pt.z - feet.z) > 1.5f || (water > WATER_LEVEL_UNKNOWN && water > hit.pt.z + 0.3f)
+					|| !ClearWay(pMe, pos, Vec3(at.x, at.y, pos.z)))
+					break;
+				// the edge: walk on off it
+				static float s_toldAt = -100.0f;
+				if (Now() - s_toldAt > 10.0f)
+				{
+					Event("down off what it stands on to %s (%.1f m)", pLeader->GetEntity()->GetName(), -dz);
+					s_toldAt = Now();
+				}
+				s_ctl.moveDir = d;
+				if (!aiming)
+				{
+					s_ctl.look = true;
+					s_ctl.yaw = Yaw(d);
+					s_ctl.pitch = 0.0f;
+					s_ctl.turnRate = 4.0f;
+				}
+				s_bot.doing.Format("down off what it stands on to %s", pLeader->GetEntity()->GetName());
+				s_bot.progAt = Now();
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// ladders (the use key's: a surface of mat_ladder). It stood under a
+	// watchtower its leader had climbed: the roof over him made LeaderUp say
+	// no, the host's navigation has no ladder links (the user's game of
+	// 2026-11-03). Now it climbs after him, and down again after him
+	struct SLadder
+	{
+		Vec3 top, bottom, orient, up;   // IsLadderUsable's (the climber faces -orient, off its top toward -orient)
+		float floorZ;                   // the floor off its top (-1e9: none)
+		SLadder(): top(ZERO), bottom(ZERO), orient(0, 1, 0), up(0, 0, 1), floorZ(-1e9f) {}
+	};
+	struct SLadderGo
+	{
+		int phase;              // 0 none, 1 walking to it, 2 the grab asked, 3 on it, 4 stepping off its top, 5 onto the floor off its top
+		bool up;                // the way on it
+		bool turned;            // turned back on it once (no climb the first way)
+		SLadder l;
+		Vec3 stand;             // where it takes hold of it
+		float phaseAt, z, zAt, seenAt, lookAt, best, bestAt;
+		int tries, walkFrame;
+		EntityId leader;        // the one it goes after (0: a ladder it did not mean to take)
+		std::vector<SLadder> known;                 // the ones the leader climbed (his copy here has their sums)
+		std::vector<std::pair<Vec3, float> > bad;   // ladders (their tops) that did not work, then
+		SLadderGo(): phase(0), up(true), turned(false), stand(ZERO), phaseAt(0), z(0), zAt(0), seenAt(-100), lookAt(-100), best(1e9f), bestAt(0), tries(0), walkFrame(-10), leader(0) {}
+	} s_ladder;
+
+	const SPlayerStats* PlayerStats(IActor* pActor)
+	{
+		if (!pActor || strcmp(static_cast<CActor*>(pActor)->GetActorClass(), CPlayer::GetActorClassType()))
+			return 0;
+		return static_cast<const SPlayerStats*>(static_cast<CPlayer*>(pActor)->GetActorStats());
+	}
+
+	int LadderSurface()
+	{
+		static int s_id = -1;
+		if (s_id == -1)
+		{
+			ISurfaceType* pType = gEnv->p3DEngine->GetMaterialManager()->GetSurfaceTypeManager()->GetSurfaceTypeByName("mat_ladder");
+			s_id = pType ? (int)pType->GetId() : -2;
+		}
+		return s_id;
+	}
+
+	// the floor one steps off its top onto (under top - orient: its own box,
+	// rays only meet it, left out)
+	float LadderFloor(const SLadder& l)
+	{
+		const Vec3 off = l.top - l.orient * 0.9f;
+		Vec3 from(off.x, off.y, l.top.z + 0.5f);
+		for (int i = 0; i < 3; ++i)
+		{
+			ray_hit hit;
+			if (!gEnv->pPhysicalWorld->RayWorldIntersection(from, Vec3(0, 0, l.top.z - 3.5f - from.z), ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid,
+				rwi_stop_at_pierceable | rwi_colltype_any, &hit, 1))
+				return -1e9f;
+			if (hit.surface_idx != LadderSurface())
+				return hit.pt.z;
+			from.z = hit.pt.z - 0.05f;
+		}
+		return -1e9f;
+	}
+
+	// the ground under a place (by a ladder's foot)
+	float GroundUnder(const Vec3& at, float fallback)
+	{
+		ray_hit hit;
+		if (gEnv->pPhysicalWorld->RayWorldIntersection(at + Vec3(0, 0, 1.0f), Vec3(0, 0, -4.0f), ent_static | ent_terrain, rwi_stop_at_pierceable | rwi_colltype_any, &hit, 1)
+			&& hit.surface_idx != LadderSurface())
+			return hit.pt.z;
+		return fallback;
+	}
+
+	Vec3 LadderFloorAt(const SLadder& l)
+	{
+		const Vec3 off = l.top - l.orient * 0.9f;
+		return Vec3(off.x, off.y, l.floorZ);
+	}
+
+	// the ladders round a place: every part of a thing there whose surface is
+	// mat_ladder (a watchtower's ladder is a part of the tower's brush, a box
+	// only rays meet), with IsLadderUsable's sums - the use key's own
+	void LaddersNear(const Vec3& at, float r, float below, float above, std::vector<SLadder>& out)
+	{
+		out.clear();
+		const int id = LadderSurface();
+		if (id < 0)
+			return;
+		IPhysicalEntity** list = 0;
+		const int n = gEnv->pPhysicalWorld->GetEntitiesInBox(at - Vec3(r, r, below), at + Vec3(r, r, above), list, ent_static | ent_rigid | ent_sleeping_rigid);
+		// (copied: the rays below may make another list)
+		std::vector<IPhysicalEntity*> things(list, list + max(n, 0));
+		for (size_t e = 0; e < things.size(); ++e)
+		{
+			IPhysicalEntity* pThing = things[e];
+			Matrix34 thingTM;
+			pe_status_pos where;
+			where.pMtx3x4 = &thingTM;
+			if (!pThing->GetStatus(&where))
+				continue;
+			pe_status_nparts nparts;
+			const int parts = pThing->GetStatus(&nparts);
+			for (int i = 0; i < parts && i < 512; ++i)
+			{
+				Matrix34 partTM;
+				pe_params_part part;
+				part.ipart = i;
+				part.pMtx3x4 = &partTM;
+				if (!pThing->GetParams(&part) || !part.pPhysGeom || !part.pPhysGeom->pGeom)
+					continue;
+				const int* pMap = !is_unused(part.pMatMapping) && part.pMatMapping ? part.pMatMapping : part.pPhysGeom->pMatMapping;
+				const int nMap = !is_unused(part.pMatMapping) && part.pMatMapping ? part.nMats : part.pPhysGeom->nMats;
+				int surface = part.pPhysGeom->surface_idx;
+				if (pMap && surface >= 0 && surface < nMap)
+					surface = pMap[surface];
+				// (a mesh of several surfaces, mat_ladder one of them: a ray at it
+				// from the climber's side says whether it is the ladder's part)
+				bool mixed = false;
+				if (surface != id && pMap)
+					for (int k = 0; k < nMap && !mixed; ++k)
+						mixed = pMap[k] == id;
+				if (surface != id && !mixed)
+					continue;
+				IStatObj* pObj = (IStatObj*)part.pPhysGeom->pGeom->GetForeignData(0);
+				if (!pObj)
+					continue;
+				const Matrix34 tm = thingTM * partTM;
+				SLadder l;
+				l.orient = tm.GetColumn1().GetNormalizedSafe(Vec3(0, 1, 0));
+				l.up = tm.GetColumn2().GetNormalizedSafe(Vec3(0, 0, 1));
+				if (l.up.z < 0.85f)
+					continue;
+				const AABB box = pObj->GetAABB();
+				l.bottom = tm.GetTranslation() + 0.5f * l.orient;
+				l.top = l.bottom + l.up * (box.max.z - box.min.z);
+				if (mixed)
+				{
+					ray_hit hit;
+					const Vec3 from = tm.GetTranslation() + l.orient * 1.5f + l.up * 1.2f;
+					if (!gEnv->pPhysicalWorld->RayWorldIntersection(from, -l.orient * 2.0f, ent_static | ent_rigid | ent_sleeping_rigid, rwi_stop_at_pierceable | rwi_colltype_any, &hit, 1)
+						|| hit.pCollider != pThing || hit.partid != part.partid || hit.surface_idx != id)
+						continue;
+				}
+				bool twice = false;
+				for (size_t k = 0; k < out.size() && !twice; ++k)
+					twice = out[k].top.GetDistance(l.top) < 0.1f;
+				if (twice)
+					continue;
+				l.floorZ = LadderFloor(l);
+				out.push_back(l);
+			}
+		}
+	}
+
+	bool LadderBad(const SLadder& l)
+	{
+		for (size_t i = 0; i < s_ladder.bad.size(); ++i)
+			if (Now() - s_ladder.bad[i].second < 60.0f && s_ladder.bad[i].first.GetDistance(l.top) < 0.5f)
+				return true;
+		return false;
+	}
+
+	// the ladders by a place: found there, and the ones the leader climbed
+	void LaddersBy(const Vec3& at, float r, float below, float above, std::vector<SLadder>& out)
+	{
+		LaddersNear(at, r, below, above, out);
+		for (size_t i = 0; i < s_ladder.known.size(); ++i)
+		{
+			const SLadder& k = s_ladder.known[i];
+			bool twice = false;
+			for (size_t j = 0; j < out.size() && !twice; ++j)
+				twice = out[j].top.GetDistance(k.top) < 0.3f;
+			if (!twice && Dist2D(k.top, at) <= r)
+				out.push_back(k);
+		}
+	}
+
+	// the ladder the leader climbs: his copy here has its sums from the
+	// server's ClGrabOnLadder (the use key's own, exact)
+	void LadderWatch(CPlayer* pMe, IActor* pLeader)
+	{
+		const SPlayerStats* pHis = pLeader && pLeader != pMe ? PlayerStats(pLeader) : 0;
+		if (!pHis || !pHis->isOnLadder)
+			return;
+		for (size_t i = 0; i < s_ladder.known.size(); ++i)
+			if (s_ladder.known[i].top.GetDistance(pHis->ladderTop) < 0.3f)
+				return;
+		SLadder l;
+		l.top = pHis->ladderTop;
+		l.bottom = pHis->ladderBottom;
+		l.orient = pHis->ladderOrientation;
+		l.up = (l.top - l.bottom).GetNormalizedSafe(Vec3(0, 0, 1));
+		l.floorZ = LadderFloor(l);
+		s_ladder.known.push_back(l);
+		if (s_ladder.known.size() > 32)
+			s_ladder.known.erase(s_ladder.known.begin());
+		CryLogAlways("[CoopAgent] %s climbs a ladder (its foot %.1f %.1f %.1f, its top %.1f, the floor off it %.1f): noted", pLeader->GetEntity()->GetName(),
+			l.bottom.x, l.bottom.y, l.bottom.z, l.top.z, l.floorZ);
+	}
+
+	// he is on the ladder of its trip (or stepping off its top)
+	bool LeaderOnIt(IActor* pLeader)
+	{
+		const SPlayerStats* st = PlayerStats(pLeader);
+		return st && (st->isOnLadder || st->isExitingLadder) && st->ladderTop.GetDistance(s_ladder.l.top) < 0.3f;
+	}
+
+	// a floor at about z all the way from one place to another (the platform
+	// off a ladder's top reaches the leader: not a second tower beside his,
+	// the open air between them a ray over it would not see)
+	bool FloorBetween(const Vec3& from, const Vec3& to, float z, IPhysicalEntity* pSkip)
+	{
+		const Vec3 d(to.x - from.x, to.y - from.y, 0.0f);
+		const int n = max(1, (int)(d.GetLength() / 0.5f));
+		for (int i = 0; i <= n; ++i)
+		{
+			const Vec3 at = from + d * ((float)i / (float)n);
+			ray_hit hit;
+			if (!gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(at.x, at.y, z + 1.0f), Vec3(0, 0, -2.0f), ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid,
+				rwi_stop_at_pierceable | rwi_colltype_any, &hit, 1, &pSkip, pSkip ? 1 : 0) || fabsf(hit.pt.z - z) > 1.0f)
+				return false;
+		}
+		return true;
+	}
+
+	// standing on something of the level's, not the terrain (a platform, a roof)
+	bool OnSomething(const Vec3& feet, IPhysicalEntity* pSkip)
+	{
+		ray_hit hit;
+		if (!gEnv->pPhysicalWorld->RayWorldIntersection(feet + Vec3(0, 0, 0.3f), Vec3(0, 0, -1.5f), ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid,
+			rwi_stop_at_pierceable | rwi_colltype_any, &hit, 1, &pSkip, pSkip ? 1 : 0))
+			return false;
+		return !hit.bTerrain;
+	}
+
+	void LadderGiveUp(const char* why)
+	{
+		Event("gives up the ladder (its top at %.1f %.1f %.1f): %s", s_ladder.l.top.x, s_ladder.l.top.y, s_ladder.l.top.z, why);
+		s_ladder.bad.push_back(std::make_pair(s_ladder.l.top, Now()));
+		s_ladder.phase = 0;
+	}
+
+	void LadderGrab(CPlayer* pMe)
+	{
+		// (the sums the grab sends: the server takes it on them by where it
+		// stands, not by its look - the look comes there bent by the network)
+		pMe->CoopSetLadder(s_ladder.l.top, s_ladder.l.bottom, s_ladder.l.orient);
+		pMe->RequestGrabOnLadder(CPlayer::eLAT_Use);
+		++s_ladder.tries;
+		s_ladder.phase = 2;
+		s_ladder.phaseAt = Now();
+		Event("takes hold of the ladder to go %s (its top %.1f m over it; try %d)", s_ladder.up ? "up" : "down",
+			s_ladder.l.top.z - pMe->GetEntity()->GetWorldPos().z, s_ladder.tries);
+	}
+
+	// off the ladder and put at a place (the step off its top that did not
+	// get there, a climb that did not move): off it on both games first, or
+	// it is pulled back onto the ladder's line
+	bool LadderPut(CPlayer* pMe, const Vec3& at, const char* why)
+	{
+		const SPlayerStats* st = PlayerStats(pMe);
+		if (st && (st->isOnLadder || st->isExitingLadder))
+		{
+			pMe->RequestLeaveLadder(CPlayer::eLAT_ReachedEnd);
+			pMe->CoopLeaveLadder();
+		}
+		if (IPhysicalEntity* pPhys = pMe->GetEntity()->GetPhysics())
+		{
+			pe_action_set_velocity still;
+			still.v.zero();
+			pPhys->Action(&still);
+		}
+		pMe->GetEntity()->SetPos(at + Vec3(0, 0, 0.05f));
+		Event("off the ladder: %s, put at %.1f %.1f %.1f", why, at.x, at.y, at.z);
+		s_ladder.phase = 0;
+		return false;
+	}
+
+	bool LadderStep(CPlayer* pMe, const Vec3& pos);
+
+	// off the ladder again: where it went
+	bool LadderDone(CPlayer* pMe, const Vec3& pos)
+	{
+		const SLadder& l = s_ladder.l;
+		s_ladder.phase = 0;
+		// (a trip that turned back on a stall did not work: not this ladder
+		// again at once, or the same stall turns it back again and again)
+		if (s_ladder.turned)
+			s_ladder.bad.push_back(std::make_pair(l.top, Now()));
+		// (off its top short of the floor: the step off is the game's animation,
+		// it may not have carried it up there - put on it before it falls. Not
+		// when it is somewhere else at once: moved, a load)
+		if (s_ladder.up && l.floorZ > -1e8f && pos.z < l.floorZ - 0.5f && pos.z > l.bottom.z + 1.5f && Dist2D(pos, l.top) < 3.0f)
+			return LadderPut(pMe, LadderFloorAt(l), string().Format("off its top %.1f m under the floor", l.floorZ - pos.z).c_str());
+		// (off its top: the game's step off - an animation - ends moving it back
+		// out over the edge at 2-3 m/s, its body not standing on the floor yet:
+		// it slid off the watchtower's platform and fell 7 m, the ladder-tower
+		// test of 2026-11-03. A moment onto the floor first)
+		if (s_ladder.up && l.floorZ > -1e8f && pos.z > l.bottom.z + 1.5f && Dist2D(pos, l.top) < 3.0f)
+		{
+			s_ladder.phase = 5;
+			s_ladder.phaseAt = Now();
+			return LadderStep(pMe, pos);
+		}
+		// (off its foot: a step away from the ladder - he coming down after it
+		// stood on its head, the review)
+		if (!s_ladder.up && Dist2D(pos, l.bottom) < 1.0f && fabsf(pos.z - l.bottom.z) < 1.5f)
+		{
+			s_ladder.phase = 5;
+			s_ladder.phaseAt = Now();
+			return LadderStep(pMe, pos);
+		}
+		if (s_ladder.up)
+			Event("up the ladder (%.1f m)", pos.z - l.bottom.z);
+		else
+			Event("down the ladder (%.1f m over its foot)", pos.z - l.bottom.z);
+		return false;
+	}
+
+	// on a ladder, taking hold of one, stepping off its top: true, it has the
+	// move this think (nothing else meanwhile: a weapon taken out stops the
+	// climb - its animation wants none - the use key or a jump lets go of it)
+	bool LadderStep(CPlayer* pMe, const Vec3& pos)
+	{
+		const SPlayerStats* st = PlayerStats(pMe);
+		if (!st)
+			return false;
+		const bool on = st->isOnLadder, exiting = st->isExitingLadder;
+		const float now = Now();
+		// (not here a while - down, a cutscene, out of the game: over; still on
+		// it - a cutscene held it there: its clocks start again, no stall)
+		if (now - s_ladder.seenAt > 1.0f && s_ladder.phase >= 2)
+		{
+			if (!on && !exiting)
+				s_ladder.phase = 0;
+			else
+			{
+				s_ladder.z = pos.z;
+				s_ladder.zAt = s_ladder.phaseAt = now;
+			}
+		}
+		s_ladder.seenAt = now;
+		// (the follow walked it to the ladder no more: a fight, another order)
+		if (s_ladder.phase == 1 && s_ladder.walkFrame < s_walk.frame - 1)
+			s_ladder.phase = 0;
+		// on one it never meant to take: its use key at a thing by a ladder
+		// (OnActionUse grabs the ladder first), a grab the server took late
+		if ((on || exiting) && s_ladder.phase < 2)
+		{
+			s_ladder.l.top = st->ladderTop;
+			s_ladder.l.bottom = st->ladderBottom;
+			s_ladder.l.orient = st->ladderOrientation;
+			s_ladder.l.up = (st->ladderTop - st->ladderBottom).GetNormalizedSafe(Vec3(0, 0, 1));
+			s_ladder.l.floorZ = LadderFloor(s_ladder.l);
+			// (taken from the floor at its top - GrabOnLadder's rule, over top - 3:
+			// back up onto that floor, not 5-8 m down away from its leader)
+			s_ladder.up = exiting || (s_ladder.l.floorZ > -1e8f && pos.z > s_ladder.l.top.z - 3.0f);
+			s_ladder.turned = false;
+			s_ladder.leader = 0;
+			s_ladder.phase = exiting ? 4 : 3;
+			s_ladder.phaseAt = s_ladder.zAt = now;
+			s_ladder.z = pos.z;
+			Event("on a ladder it did not mean to take: %s", exiting ? "off at its top" : s_ladder.up ? "back up off it at its top" : "down off it");
+		}
+		if (s_ladder.phase < 2)
+			return false;
+		s_ctl.moveDir.zero();
+		// onto the floor off its top: its speed out over the edge taken off, a
+		// step in; slipping under the floor, put on it
+		if (s_ladder.phase == 5)
+		{
+			const SLadder& l = s_ladder.l;
+			if (on || exiting)
+			{
+				s_ladder.phase = 0;
+				return false;
+			}
+			Vec3 in(-l.orient.x, -l.orient.y, 0.0f);
+			in.NormalizeSafe(Vec3(0, -1, 0));
+			// (off its foot: a step away from it)
+			if (!s_ladder.up)
+			{
+				const float away = Vec3(pos.x - l.bottom.x, pos.y - l.bottom.y, 0.0f).Dot(-in);
+				if (now - s_ladder.phaseAt > 0.8f || away > 1.0f)
+				{
+					s_ladder.phase = 0;
+					Event("down the ladder (%.1f m over its foot)", pos.z - l.bottom.z);
+					return false;
+				}
+				s_ctl.moveDir = -in;
+				s_ctl.look = true;
+				s_ctl.yaw = Yaw(-in);
+				s_ctl.pitch = 0.0f;
+				s_ctl.turnRate = 4.0f;
+				s_bot.doing = "stepping away from the ladder's foot";
+				return true;
+			}
+			const float inward = Vec3(pos.x - l.top.x, pos.y - l.top.y, 0.0f).Dot(in);
+			if (IPhysicalEntity* pPhys = pMe->GetEntity()->GetPhysics())
+			{
+				pe_status_dynamics dyn;
+				if (pPhys->GetStatus(&dyn))
+				{
+					const float out = -Vec3(dyn.v.x, dyn.v.y, 0.0f).Dot(in);
+					if (out > 0.1f)
+					{
+						pe_action_set_velocity set;
+						set.v = dyn.v + in * out;
+						pPhys->Action(&set);
+					}
+				}
+			}
+			if (pos.z < l.floorZ - 0.4f)
+				return LadderPut(pMe, LadderFloorAt(l), "slipping off the floor at its top");
+			if (now - s_ladder.phaseAt > 0.8f || inward > 1.4f)
+			{
+				s_ladder.phase = 0;
+				Event("up the ladder (%.1f m)", pos.z - l.bottom.z);
+				return false;
+			}
+			s_ctl.moveDir = in;
+			s_ctl.look = true;
+			s_ctl.yaw = Yaw(in);
+			s_ctl.pitch = 0.0f;
+			s_ctl.turnRate = 4.0f;
+			s_bot.doing = "stepping onto the floor off the ladder";
+			return true;
+		}
+		if (s_ladder.phase == 2)
+		{
+			if (on || exiting)
+			{
+				s_ladder.phase = exiting ? 4 : 3;
+				s_ladder.phaseAt = s_ladder.zAt = now;
+				s_ladder.z = pos.z;
+				Event("on the ladder, %s", s_ladder.up ? "up" : "down");
+			}
+			// (refused - the server's copy not by it - or lost on the way)
+			else if (now - s_ladder.phaseAt > 2.0f)
+			{
+				if (s_ladder.tries >= 3)
+				{
+					LadderGiveUp("the server would not let it on (3 tries)");
+					return false;
+				}
+				if (LeaderOnIt(ActorOf(s_ladder.leader)))
+				{
+					Event("leaves the ladder be: he is on it");
+					s_ladder.phase = 0;
+					return false;
+				}
+				LadderGrab(pMe);
+			}
+			s_bot.doing = "taking hold of the ladder";
+			return true;
+		}
+		if (s_ladder.phase == 3)
+		{
+			if (exiting)
+			{
+				s_ladder.phase = 4;
+				s_ladder.phaseAt = now;
+			}
+			else if (!on)
+				return LadderDone(pMe, pos);
+			else
+			{
+				// (the left hand's check for the use prompt rewrites the ladder by
+				// the look: kept to this one, or the server refuses its way off)
+				if (!st->ladderTop.IsEquivalent(s_ladder.l.top, 0.05f) || !st->ladderBottom.IsEquivalent(s_ladder.l.bottom, 0.05f))
+					pMe->CoopSetLadder(s_ladder.l.top, s_ladder.l.bottom, s_ladder.l.orient);
+				// (he took the ladder too, coming the other way: back after him)
+				if (IActor* pHim = LeaderOnIt(ActorOf(s_ladder.leader)) ? ActorOf(s_ladder.leader) : 0)
+				{
+					const float hisZ = pHim->GetEntity()->GetWorldPos().z;
+					if ((s_ladder.up ? hisZ > pos.z : hisZ < pos.z) && fabsf(hisZ - pos.z) < 4.0f)
+					{
+						s_ladder.up = !s_ladder.up;
+						s_ladder.z = pos.z;
+						s_ladder.zAt = now;
+						Event("%s is on the ladder too, coming %s: back %s", pHim->GetEntity()->GetName(), s_ladder.up ? "up" : "down", s_ladder.up ? "up" : "down");
+					}
+				}
+				s_ctl.ladder = s_ladder.up ? 1 : -1;
+				s_ctl.look = true;
+				s_ctl.yaw = Yaw(-s_ladder.l.orient);
+				s_ctl.pitch = s_ladder.up ? 0.35f : -0.35f;
+				s_ctl.turnRate = 3.0f;
+				// (no nearer its end 2 s: the step off its top blocked - a railing in
+				// the game's ray - or no climb at all; never let go up there)
+				if (fabsf(pos.z - s_ladder.z) > 0.15f)
+				{
+					s_ladder.z = pos.z;
+					s_ladder.zAt = now;
+				}
+				else if (now - s_ladder.zAt > 2.0f)
+				{
+					const float toTop = s_ladder.l.top.z - pos.z, overFoot = pos.z - s_ladder.l.bottom.z;
+					if (s_ladder.up && toTop < 3.0f && s_ladder.l.floorZ > -1e8f)
+						return LadderPut(pMe, LadderFloorAt(s_ladder.l), "the step off its top did not come");
+					if (!s_ladder.up && overFoot < 2.5f)
+					{
+						s_ladder.bad.push_back(std::make_pair(s_ladder.l.top, now));
+						Event("no further down the ladder, %.1f m over its foot: lets go", overFoot);
+						pMe->RequestLeaveLadder(CPlayer::eLAT_None);
+						pMe->CoopLeaveLadder();
+						s_ladder.phase = 0;
+						return false;
+					}
+					if (!s_ladder.turned)
+					{
+						s_ladder.turned = true;
+						s_ladder.up = !s_ladder.up;
+						s_ladder.zAt = now;
+						Event("no further %s the ladder (%.1f m over its foot): %s again", s_ladder.up ? "down" : "up", overFoot, s_ladder.up ? "up" : "down");
+					}
+					else
+					{
+						s_ladder.bad.push_back(std::make_pair(s_ladder.l.top, now));
+						// (no climb either way: at its nearer end)
+						if (toTop < overFoot && s_ladder.l.floorZ > -1e8f)
+							return LadderPut(pMe, LadderFloorAt(s_ladder.l), "no climb either way");
+						const Vec3 foot = s_ladder.l.bottom + s_ladder.l.orient * 0.9f;
+						return LadderPut(pMe, Vec3(foot.x, foot.y, GroundUnder(Vec3(foot.x, foot.y, s_ladder.l.bottom.z), s_ladder.l.bottom.z)), "no climb either way");
+					}
+				}
+				s_bot.doing.Format("on the ladder, %s", s_ladder.up ? "up" : "down");
+				return true;
+			}
+		}
+		// stepping off its top: the game's animation steps it onto the floor,
+		// then it lets go (at most 2.5 s, then put there)
+		if (on || exiting)
+		{
+			if (now - s_ladder.phaseAt > 2.5f)
+			{
+				if (s_ladder.l.floorZ > -1e8f)
+					return LadderPut(pMe, LadderFloorAt(s_ladder.l), "its step off the top took 2.5 s");
+				pMe->RequestLeaveLadder(CPlayer::eLAT_ReachedEnd);
+				pMe->CoopLeaveLadder();
+			}
+			s_bot.doing = "stepping off the ladder at its top";
+			return true;
+		}
+		return LadderDone(pMe, pos);
+	}
+
+	// following one up a ladder (a watchtower: LeaderUp sees its roof over
+	// him, the follow stood under him) or down one (DropToHim drops 3.2 m at
+	// most). True: it has the move this think
+	bool LadderFollow(CPlayer* pMe, const Vec3& pos, IActor* pLeader, bool threatened)
+	{
+		static const bool s_off = getenv("COOP_TEST_NO_LADDER") != 0;
+		const float now = Now();
+		const Vec3 feet = pLeader->GetEntity()->GetWorldPos();
+		const char* name = pLeader->GetEntity()->GetName();
+		const float rise = feet.z - pos.z;
+		if (s_ladder.phase >= 2)
+			return true;
+		if (s_off || pMe->GetLinkedVehicle() || pLeader->GetLinkedVehicle() || s_carry.mode != eC_None)
+		{
+			s_ladder.phase = 0;
+			return false;
+		}
+		if (s_ladder.phase == 1)
+		{
+			// (he is not up there or down there any more, he is on it, a fight on
+			// the way up: not now. Down it in a fight too: up there it only stood
+			// at the railing, or walked off the edge toward him)
+			const bool onIt = LeaderOnIt(pLeader);
+			const bool still = !onIt && (s_ladder.up ? rise > 1.5f && Dist2D(feet, s_ladder.l.top) < 10.0f : rise < -1.5f);
+			if (!still || (threatened && s_ladder.up))
+			{
+				Event("leaves the ladder be: %s", onIt ? "he is on it" : still ? "a fight" : s_ladder.up ? "he is not up there now" : "he is not down there now");
+				s_ladder.phase = 0;
+				return false;
+			}
+			s_ladder.walkFrame = s_walk.frame;
+			const float d = Dist2D(pos, s_ladder.stand);
+			if (d < s_ladder.best - 1.0f)
+			{
+				s_ladder.best = d;
+				s_ladder.bestAt = now;
+			}
+			if (MoveTo(pMe, s_ladder.stand, 0.6f, true, false, ""))
+			{
+				s_ctl.moveDir.zero();
+				LadderGrab(pMe);
+				return true;
+			}
+			if (now - s_ladder.bestAt > 15.0f || now - s_ladder.phaseAt > 60.0f)
+			{
+				LadderGiveUp(string().Format("no way to it (%.1f m off)", d).c_str());
+				return false;
+			}
+			s_bot.doing.Format("to the ladder %s %s", s_ladder.up ? "up to" : "down after", name);
+			return true;
+		}
+		if ((threatened && rise > 0.0f) || Dist2D(feet, pos) > 30.0f || fabsf(rise) < 2.0f || now < s_ladder.lookAt)
+			return false;
+		// (he is on a ladder himself: after him once he is off it)
+		const SPlayerStats* pHis = PlayerStats(pLeader);
+		if (pHis && (pHis->isOnLadder || pHis->isExitingLadder))
+			return false;
+		s_ladder.lookAt = now + 2.0f;
+		IPhysicalEntity* pSelf = pMe->GetEntity()->GetPhysics();
+		const bool up = rise > 0.0f;
+		std::vector<SLadder> found;
+		SLadder best;
+		float bestD = 1e9f;
+		if (up)
+		{
+			// (he stands up on something, not on a hill; the host's way walks up
+			// to him: stairs, no ladder)
+			IPhysicalEntity* pHisPhys = pLeader->GetEntity()->GetPhysics();
+			if (!OnSomething(feet, pHisPhys))
+				return false;
+			if (now - s_up.wayAt < 12.0f && Dist2D(s_up.wayGoal, feet) < 1.5f && fabsf(s_up.wayEnd.z - feet.z) < 1.0f && Dist2D(s_up.wayEnd, feet) < 3.0f)
+				return false;
+			LaddersBy(feet, 8.0f, rise + 3.0f, 3.0f, found);
+			for (size_t i = 0; i < found.size(); ++i)
+			{
+				const SLadder& l = found[i];
+				const float dd = Dist2D(l.bottom, pos);
+				if (LadderBad(l) || Dist2D(l.top, feet) > 8.0f || l.floorZ < -1e8f || fabsf(l.floorZ - feet.z) > 1.0f || l.bottom.z > pos.z + 1.5f || l.bottom.z < pos.z - 4.0f || dd >= bestD
+					|| !FloorBetween(LadderFloorAt(l), feet, l.floorZ, pHisPhys))
+					continue;
+				bestD = dd;
+				best = l;
+			}
+		}
+		else
+		{
+			// (it stands up on something; down a ladder by it to the floor it is on)
+			if (!OnSomething(pos, pSelf))
+				return false;
+			LaddersBy(pos, 8.0f, -rise + 3.0f, 3.0f, found);
+			for (size_t i = 0; i < found.size(); ++i)
+			{
+				const SLadder& l = found[i];
+				const float dd = Dist2D(l.top, pos);
+				if (LadderBad(l) || dd > 8.0f || l.floorZ < -1e8f || fabsf(l.floorZ - pos.z) > 1.0f || l.bottom.z > pos.z - 2.0f || dd >= bestD
+					|| !FloorBetween(pos, LadderFloorAt(l), l.floorZ, pSelf))
+					continue;
+				bestD = dd;
+				best = l;
+			}
+		}
+		if (bestD > 1e8f)
+			return false;
+		s_ladder.l = best;
+		s_ladder.up = up;
+		s_ladder.turned = false;
+		s_ladder.phase = 1;
+		s_ladder.phaseAt = s_ladder.bestAt = now;
+		s_ladder.best = 1e9f;
+		s_ladder.tries = 0;
+		s_ladder.walkFrame = s_walk.frame;
+		s_ladder.leader = pLeader->GetEntityId();
+		// (up: 0.9 m out from its foot on the climber's side; down: on the floor
+		// behind its top)
+		s_ladder.stand = up ? Vec3(best.bottom.x, best.bottom.y, pos.z) + best.orient * 0.9f : LadderFloorAt(best);
+		Event("goes %s the ladder %s %s (its top %.1f m over it, the floor off it %.1f m)", up ? "up" : "down", up ? "to" : "after", name, best.top.z - pos.z, best.floorZ - pos.z);
+		return true;
+	}
+
+	// following one up on something: up to him, or a spot below; true: it
+	// took the move this think
+	bool UpStep(CPlayer* pMe, const Vec3& pos, const Vec3& eye, IActor* pLeader, bool aiming, IActor* pEnemy)
+	{
+		const float now = Now();
+		const Vec3 feet = pLeader->GetEntity()->GetWorldPos();
+		const char* name = pLeader->GetEntity()->GetName();
+		// a climb up to him under way (not when he jumped down meanwhile)
+		if (s_up.climbing)
+		{
+			if (s_bot.climbUntil > 0.0f && (feet.z - s_bot.climbFromZ < UP_LEAVE || Dist2D(feet, s_up.feet) > 6.0f))
+			{
+				Event("stops climbing up: %s is not up there any more", name);
+				s_bot.climbUntil = 0.0f;
+				s_bot.strengthJumpAt = -1.0f;
+			}
+			if (s_bot.climbUntil > 0.0f)
+			{
+				ClimbStep(pMe, pos);
+				s_bot.doing.Format("climbing up to %s (%.1f m)", name, s_up.rise);
+				return true;
+			}
+			s_up.climbing = false;
+			// (still below: that take-off no more once it failed there twice)
+			if (pos.z < feet.z - UP_LEAVE)
+			{
+				if (s_bot.climbFails >= 2)
+					UpBadAdd(s_up.takeoff);
+				s_up.searchedAt = -100.0f;
+			}
+		}
+		if (DropToHim(pMe, pos, pLeader, aiming))
+			return true;
+		// (a walk up to him found a moment ago, he still there: the follow)
+		if (now < s_up.walkUntil && Dist2D(feet, s_up.feet) < 1.5f)
+			return false;
+		if (!LeaderUp(pMe, pos, pLeader))
+		{
+			if (s_up.on)
+			{
+				s_up.on = false;
+				s_up.haveTakeoff = s_up.haveHold = false;
+				s_up.told.clear();
+				// (the host's way that ended up there: a new one; not on its
+				// way to a cover)
+				if (!s_bot.haveCover)
+				{
+					s_bot.path.clear();
+					s_bot.pathAt = -100.0f;
+				}
+				s_bot.local.clear();
+				s_bot.stuck = 0;
+				s_bot.arriveBlockedSince = -1.0f;
+				s_bot.unreachSince = -1.0f;
+				s_bot.circleSince = -1.0f;
+				s_bot.progSeen = -100.0f;
+				if (Dist2D(pos, feet) < 8.0f && UpOnSomething(pMe, pLeader, pos))
+					Event("up with %s now", name);
+				else
+					Event("%s is down again: follows him", name);
+			}
+			return false;
+		}
+		if (!s_up.on)
+		{
+			s_up.on = true;
+			s_up.haveTakeoff = s_up.haveHold = false;
+			s_up.searchedAt = -100.0f;
+			s_up.feet = feet;
+		}
+		// (he moved up there: look again)
+		if (Dist2D(feet, s_up.feet) > 1.5f || fabsf(feet.z - s_up.feet.z) > 1.0f)
+		{
+			s_up.feet = feet;
+			s_up.searchedAt = -100.0f;
+			s_up.haveHold = false;
+		}
+		const bool threatened = now - s_bot.hitAt < 6.0f || s_bot.retreating || (s_bot.enemy && now - s_bot.enemySeenAt < 8.0f);
+		if (now - s_up.searchedAt > (s_up.haveTakeoff ? 3.0f : 1.0f))
+		{
+			s_up.searchedAt = now;
+			const float t0 = gEnv->pTimer->GetAsyncCurTime();
+			const int way = FindWayUp(pMe, pos, pLeader);
+			const float ms = (gEnv->pTimer->GetAsyncCurTime() - t0) * 1000.0f;
+			if (way == 2)
+			{
+				// (the follow walks it: MoveTo's own stalls and ways round as
+				// ever, not a fresh start every few seconds)
+				s_up.walkUntil = now + 10.0f;
+				s_up.on = false;
+				s_up.told.clear();
+				return false;
+			}
+			s_up.haveTakeoff = way == 1;
+			string said;
+			if (s_up.haveTakeoff)
+				said.Format("%s is up on %s %.1f m over it: climbs at %.1f %.1f (an edge %.1f m up%s; %.1f ms)", name, s_up.what.c_str(), feet.z - pos.z,
+					s_up.takeoff.x, s_up.takeoff.y, s_up.rise, s_up.over ? ", an eave" : "", ms);
+			else
+				said.Format("%s is up on %s %.1f m over it: no way up for it, waits below (%.1f ms)", name, s_up.what.c_str(), feet.z - pos.z, ms);
+			if (threatened)
+				said += ", a fight on: stays below";
+			// (said once a place)
+			if (said.substr(0, said.find('(')) != s_up.told.substr(0, s_up.told.find('(')))
+			{
+				Event("%s", said.c_str());
+				s_up.told = said;
+			}
+		}
+		// (over a fence on the way, landing by the take-off: that climb has the move
+		// till it is down; taken for this one's it was "refused here", the place barred
+		// for a minute, the review)
+		if (s_bot.climbUntil > 0.0f && ClimbStep(pMe, pos))
+		{
+			s_bot.doing.Format("over what is in the way to %s", name);
+			return true;
+		}
+		// a fight on: no climb now - it keeps its place below, a cover asked
+		// for at once (not 4 s in the open first)
+		if (threatened || aiming)
+		{
+			if (aiming && pEnemy && !s_bot.haveCover)
+				AskCover(pEnemy, true);
+			if (!s_up.haveHold)
+			{
+				s_up.haveHold = true;
+				s_up.hold = pos;
+				if (!HeadRoom(pMe, pos, 0.5f))
+					FindHold(pMe, pos, pLeader);
+			}
+			if (!MoveTo(pMe, s_up.hold, 2.5f, false, false, "") && s_bot.stuck >= 2)
+				s_up.hold = pos;
+			return true;
+		}
+		if (s_up.haveTakeoff)
+		{
+			if (Dist2D(pos, s_up.takeoff) > 0.5f)
+			{
+				s_mayVault = true;
+				const bool atTakeoff = MoveTo(pMe, s_up.takeoff, 0.4f, true, false, "");
+				s_mayVault = false;
+				if (!atTakeoff)
+				{
+					if (s_bot.stuck >= 2)
+					{
+						Event("no way to its take-off below %s's edge: another", name);
+						UpBadAdd(s_up.takeoff);
+						s_up.haveTakeoff = false;
+						s_up.searchedAt = -100.0f;
+					}
+					s_bot.doing.Format("to below the edge, to climb up to %s", name);
+					return true;
+				}
+			}
+			s_ctl.moveDir.zero();
+			// (the strength jump takes 70 of the energy: it waits for it there)
+			CNanoSuit* pSuit = pMe->GetNanoSuit();
+			if (!pSuit || pSuit->GetSuitEnergy() < 90.0f)
+			{
+				LookAt(eye, s_up.edge + Vec3(0, 0, 0.5f), 3.0f);
+				s_bot.doing.Format("below the edge: waits for the suit's energy to climb up to %s", name);
+				return true;
+			}
+			string why;
+			why.Format("up to %s on %s", name, s_up.what.c_str());
+			// (straight up, on over the edge at the top - a wall under the edge
+			// too: a run in at it took the head into the roof's structure, up
+			// 1.2 m and back, twice a test of the user's canopy; straight up it
+			// got on)
+			if (StartClimb(pMe, pos, s_up.dir, s_up.rise, why.c_str(), false, s_up.over ? 3.6f : 4.0f, 1, &s_up.takeoff))
+			{
+				s_up.climbing = true;
+				ClimbStep(pMe, pos);
+				s_bot.doing.Format("climbing up to %s (%.1f m)", name, s_up.rise);
+				return true;
+			}
+			// (refused here: failed twice lately, no room over its head)
+			UpBadAdd(s_up.takeoff);
+			s_up.haveTakeoff = false;
+			s_up.searchedAt = -100.0f;
+		}
+		// a spot below in his sight, and there it stands (not for his feet: that
+		// was round the hut and to and fro along its wall)
+		if (!s_up.haveHold)
+			FindHold(pMe, pos, pLeader);
+		s_mayVault = true;
+		const bool atHold = MoveTo(pMe, s_up.hold, 1.0f, true, false, "");
+		s_mayVault = false;
+		if (!atHold)
+		{
+			if (s_bot.stuck >= 2)
+			{
+				UpBadAdd(s_up.hold);
+				s_up.hold = pos;
+			}
+			s_bot.doing.Format("to a spot below %s (up on %s)", name, s_up.what.c_str());
+		}
+		else
+		{
+			const Vec3 f = pLeader->GetEntity()->GetWorldRotation().GetColumn1();
+			s_ctl.look = true;
+			s_ctl.yaw = Yaw(f);
+			s_ctl.pitch = 0.0f;
+			s_ctl.turnRate = 2.0f;
+			s_bot.doing.Format("below %s (up on %s): waits in his sight", name, s_up.what.c_str());
+			// (waiting there: the host's way to his feet now and then - stairs, a
+			// ramp it does not see from his feet straight: a walk, LeaderUp)
+			static float s_wayAskAt = -100.0f;
+			if (now - s_wayAskAt > 6.0f)
+			{
+				s_wayAskAt = now;
+				s_bot.pathAskAt = 0.0f;
+				AskPath(feet);
+			}
+		}
+		return true;
+	}
+
 	void Think(float frameTime)
 	{
 		CPlayer* pMe = LocalPlayer();
+		// (a LAW shot or a C4 charge not stepped in the last think - Think
+		// returned earlier for a revive, a fall back, a ride, a cutscene: over,
+		// the LAW put away)
+		static int s_thinkFrame = 0;
+		++s_thinkFrame;
+		if (s_heavy.phase != 0 && s_heavy.steppedFrame != s_thinkFrame - 1 && pMe)
+			HeavyLeft(pMe);
+		++s_walk.frame;
 		s_ctl.moveDir.zero();
 		s_ctl.look = false;
+		s_ctl.lookAim = false;
 		s_ctl.sprint = false;
 		s_ctl.jump = false;
 		// (a climb MoveTo no longer looks after - there, another order, down: over)
@@ -5033,6 +9241,7 @@ namespace
 		s_ctl.crouch = false;
 		s_ctl.lean = 0;
 		s_ctl.prone = false;
+		s_ctl.ladder = 0;
 		s_bot.zoomWant = false;
 		s_tetherRadius = 0.0f;
 		static bool s_wasInGame = false;
@@ -5049,6 +9258,24 @@ namespace
 		if (!s_wasInGame)
 		{
 			s_wasInGame = true;
+			s_blownUp.clear();
+			s_rocketsIn.clear();
+			s_objVehicle.clear();
+			s_playerVehicles.clear();
+			s_heavyNoLine.clear();
+			s_badPlaces.clear();
+			// (another level perhaps, its vehicles under the same ids: the host
+			// tells the damaged ones again within 10 s)
+			s_hostDamage.clear();
+			AskVehicleDamage();
+			// (the leader's trail, its walk: of the world before)
+			s_walk = SWalk();
+			// (the ladders: of the world before)
+			s_ladder = SLadderGo();
+			// (the loot seen and given up: of the world before, its ids taken
+			// again by others here - the host's new items after a revive among them)
+			s_bot.lootSeen.clear();
+			s_bot.lootFailed.clear();
 			ResetFight("in the game again");
 		}
 		if (Now() >= s_bot.statsAt)
@@ -5203,6 +9430,54 @@ namespace
 			s_thinkInVehicle = pMyVehicle != 0;
 		}
 
+		// pushed under the terrain: a hull coming down on it moves the capsule
+		// by up to 2*dt*speed in one physics step, at this game's 16 fps mostly
+		// 0.5-2 m, once 2.6 m and 3 m with the hull lying on it (companion-pier-
+		// wreck-fall), and with the capsule's centre under the terrain nothing
+		// holds it any more: it fell to the sea plane under the pier and drowned
+		// there (the user's game of 2026-10-26). Back on the terrain where it
+		// stood, at once. Not after a far step (a move; the net's below), not at a
+		// place of the level down there (a vis area, a hole in the terrain, a floor
+		// right below it); with the hull lying on it only a few times, then the
+		// net puts it by the host
+		{
+			static int s_aboveFrame = -1, s_backs = 0;
+			static float s_aboveZ = 0.0f, s_backAt = -100.0f;
+			const SStanceInfo* pBody = pMe->GetStanceInfo(pMe->GetStance());
+			const float ground = gEnv->p3DEngine->GetTerrainElevation(pos.x, pos.y);
+			if (pos.z + (pBody ? pBody->heightCollider - pBody->heightPivot : 1.2f) >= ground)
+			{
+				s_aboveFrame = s_thinkFrame;
+				s_aboveZ = pos.z;
+			}
+			else if (s_aboveFrame == s_thinkFrame - 1 && s_aboveZ - pos.z < 5.0f && !down && !pMyVehicle && !pMe->InZeroG() && !gEnv->p3DEngine->GetVisAreaFromPos(pos))
+			{
+				if (Now() - s_backAt > 3.0f)
+					s_backs = 0;
+				IPhysicalEntity* pSelf = pMe->GetEntity()->GetPhysics();
+				ray_hit hit;
+				const bool terrainHere = gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(pos.x, pos.y, ground + 0.5f), Vec3(0, 0, -1.0f), ent_terrain,
+					rwi_stop_at_pierceable | rwi_colltype_any, &hit, 1, &pSelf, pSelf ? 1 : 0) > 0;
+				const bool floorBelow = gEnv->pPhysicalWorld->RayWorldIntersection(pos + Vec3(0, 0, 0.5f), Vec3(0, 0, -3.0f), ent_static,
+					rwi_stop_at_pierceable | rwi_colltype_any, &hit, 1, &pSelf, pSelf ? 1 : 0) > 0;
+				if (s_backs < 3 && terrainHere && !floorBelow)
+				{
+					++s_backs;
+					s_backAt = Now();
+					Event("pushed under the terrain at %.1f %.1f %.2f, the terrain at %.2f: back on it", pos.x, pos.y, pos.z, ground);
+					// (the fall's speed stays through a move)
+					if (pSelf)
+					{
+						pe_action_set_velocity still;
+						still.v.zero();
+						pSelf->Action(&still);
+					}
+					pMe->GetEntity()->SetPos(Vec3(pos.x, pos.y, ground + 0.05f));
+					return;
+				}
+			}
+		}
+
 		// where it is in its own game, for the host's game: the answer is
 		// where the downed teammates lie there (a body falls its own way on
 		// each computer), and should the two games have it apart, it is put
@@ -5214,6 +9489,79 @@ namespace
 			where.Format("%.2f %.2f %.2f %s", pos.x, pos.y, pos.z, pMyVehicle ? pMyVehicle->GetEntity()->GetName() : "-");
 			if (CGameRules* pRules = g_pGame->GetGameRules())
 				pRules->CoopSendSyncToServer(15, 7, 0, where.c_str(), "", 0, 0.0f);
+		}
+
+		// out of the world in its own game: under the terrain over nothing, or
+		// swimming in the sea plane under the terrain. Nothing brought it back:
+		// both games agreed, so the host's game saw nothing wrong, and the
+		// catch-ups count the way on the map (it drowned 14 m under the pier,
+		// the host right over it; it fell 260 m to the sea under the tank's
+		// tunnel; the user's game of 2026-10-26). A 500 m ray as the fall guard's:
+		// a mine's tunnel under the terrain has a floor down there
+		{
+			static float s_worldAt = 0.0f, s_outSince = -1.0f, s_outAskedAt = -100.0f;
+			static Vec3 s_safeAt(ZERO);
+			if (pMyVehicle)
+				s_outSince = -1.0f;
+			else if (Now() >= s_worldAt)
+			{
+				s_worldAt = Now() + 0.25f;
+				const float ground = gEnv->p3DEngine->GetTerrainElevation(pos.x, pos.y);
+				const bool swimming = pMe->IsSwimming() || pMe->ShouldSwim();
+				const char* how = 0;
+				// (floating in zero gravity in the alien ship: nothing under it is no fall;
+				// in a vis area, Harbor's flooded sewers, the level's tunnels: a place of the
+				// level under its terrain, the water there too, the review. Until its breath
+				// runs out there: told to hold in a pipe, or under the host on the street,
+				// nothing else gets it out, and by the game's code drowning starts after 60 s)
+				const SActorStats* pBreath = pMe->GetActorStats();
+				const bool levelsOwn = gEnv->p3DEngine->GetVisAreaFromPos(pos) && !(swimming && pBreath && pBreath->headUnderWaterTimer >= 40.0f);
+				// (he is down there too, close by: put by him it would only hop round him,
+				// past the sewers' last vis area, the review)
+				IActor* pHostNow = HostPlayer();
+				const Vec3 hostAt = pHostNow ? pHostNow->GetEntity()->GetWorldPos() : Vec3(ZERO);
+				const bool withHost = pHostNow && pHostNow != pMe && hostAt.GetDistance(pos) < 30.0f
+					&& hostAt.z < gEnv->p3DEngine->GetTerrainElevation(hostAt.x, hostAt.y) - 1.0f;
+				if (pos.z < ground - 1.0f && !pMe->InZeroG() && !levelsOwn && !withHost)
+				{
+					IPhysicalEntity* pSelf = pMe->GetEntity()->GetPhysics();
+					ray_hit floor;
+					if (swimming)
+						how = "in the water under the terrain";
+					else if (!gEnv->pPhysicalWorld->RayWorldIntersection(pos + Vec3(0, 0, 0.5f), Vec3(0, 0, -500.0f), ent_static | ent_terrain,
+						rwi_stop_at_pierceable | rwi_colltype_any, &floor, 1, &pSelf, pSelf ? 1 : 0))
+						how = "over nothing under the terrain";
+				}
+				const SActorStats* pWorldStats = pMe->GetActorStats();
+				if (!how && !swimming && pWorldStats && pWorldStats->inAir <= 0.05f)
+					s_safeAt = pos;
+				if (!how)
+					s_outSince = -1.0f;
+				else if (s_outSince < 0.0f)
+					s_outSince = Now();
+				else if (Now() - s_outSince >= 0.5f && Now() - s_outAskedAt > 2.0f)
+				{
+					s_outAskedAt = Now();
+					Event("out of the world (%s) at %.1f %.1f %.1f, the terrain at %.1f: back up", how, pos.x, pos.y, pos.z, ground);
+					// (the fall's speed stays through a move)
+					if (IPhysicalEntity* pPhys = pMe->GetEntity()->GetPhysics())
+					{
+						pe_action_set_velocity still;
+						still.v.zero();
+						pPhys->Action(&still);
+					}
+					s_bot.askAt = 0.0f;
+					Ask(9, string().Format("%.2f %.2f %.2f", s_safeAt.x, s_safeAt.y, s_safeAt.z).c_str());
+				}
+			}
+		}
+
+		// a ladder: nothing else while on one or taking hold of it
+		if (LadderStep(pMe, pos))
+		{
+			Fire(pMe, false);
+			HoldUse(pMe, false, 0);
+			return;
 		}
 
 		// a grenade throw begun is finished first (a second or two)
@@ -5233,6 +9581,8 @@ namespace
 		IActor* pLeader = s_bot.leader.empty() ? HostPlayer() : ActorByName(s_bot.leader.c_str());
 		if (!pLeader)
 			pLeader = HostPlayer();
+		TrailStep(pLeader);
+		LadderWatch(pMe, pLeader);
 		// the suit's mode on every way out of here (falling back, reviving,
 		// picking up, getting into a vehicle return early: the cloak to get
 		// away never came, a speed or strength mode stayed on with no armor)
@@ -5243,6 +9593,7 @@ namespace
 			IActor* pLeader;
 			~SSuitAtEnd()
 			{
+				FaceStep(pMe);
 				ZoomStep(pMe);
 				SuitStep(pMe, pos, pLeader, ActorOf(s_bot.enemy));
 			}
@@ -5362,12 +9713,24 @@ namespace
 			// badly hurt: out of the fire first (dead it revives nobody)
 			if (Survive(pMe, pos, eye, pEnemy))
 				return;
+			// (it up a watchtower, he down below it, or the other way round: by
+			// its ladder; its squares never step down more than half a metre, the
+			// put-next waits 30 s and wants him over 6 m off, the review. The
+			// trigger let go: a burst of the last think stayed held all the way)
+			if (LadderFollow(pMe, pos, pDowned, false))
+			{
+				Fire(pMe, false);
+				HoldUse(pMe, false, 0);
+				s_bot.reviveSince = -1;
+				s_bot.reachFailSince = -1;
+				return;
+			}
 			// (a vehicle shot almost to pieces next to him, see below)
 			IVehicle* pBomb = 0;
 			{
 				IVehicleIteratorPtr pVs = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
 				while (IVehicle* pV = pVs->Next())
-					if (!pV->IsDestroyed() && pV->GetDamageRatio() > 0.9f && Dist2D(pV->GetEntity()->GetWorldPos(), body) < 7.0f)
+					if (!Wrecked(pV) && DamageOf(pV) > 0.9f && Dist2D(pV->GetEntity()->GetWorldPos(), body) < 7.0f)
 					{
 						pBomb = pV;
 						break;
@@ -5375,9 +9738,30 @@ namespace
 			}
 			// (a revive under way too: the camp's jeep blew up by the host's
 			// body while the companion revived him, 108 damage; the review.
-			// Not for ever: 40 s after he went down it goes to him anyway, as
-			// clearing the way below)
-			const bool bombWait = pBomb && Now() - s_bot.downedSince < 40.0f && (underFire || pEnemy || Now() - s_bot.hitAt < 8.0f);
+			// Not for ever: 40 s after it came there it goes to him anyway)
+			// (the 40 s from when it is within 15 m of him or of it with the
+			// danger on, not from when he went down or it was found: it came
+			// late and waited for nothing; and each downing its own - by the
+			// same car the next time it waited not at all, the review)
+			// (afresh for a downing after its 40 s began, as its game saw him go
+			// down - not for which of two down by it it goes to now: each switch
+			// gave it a fresh 40 s; and seen while it was down itself too, the
+			// review)
+			static EntityId s_bombId = 0;
+			static float s_bombSince = -1.0f;
+			std::map<EntityId, float>::const_iterator downAt = s_bot.downAt.find(pDowned->GetEntityId());
+			const float downing = downAt != s_bot.downAt.end() ? downAt->second : s_bot.downedSince;
+			const bool bombDanger = underFire || pEnemy || Now() - s_bot.hitAt < 8.0f;
+			if (!pBomb)
+				s_bombId = 0;
+			else if (pBomb->GetEntityId() != s_bombId || (s_bombSince >= 0.0f && downing > s_bombSince))
+			{
+				s_bombId = pBomb->GetEntityId();
+				s_bombSince = -1.0f;
+			}
+			if (pBomb && s_bombSince < 0.0f && bombDanger && (d < 15.0f || Dist2D(pos, pBomb->GetEntity()->GetWorldPos()) < 15.0f))
+				s_bombSince = Now();
+			const bool bombWait = pBomb && s_bombSince >= 0.0f && Now() - s_bombSince < 40.0f && bombDanger;
 			// in danger on the way: to him cloaked when the energy is enough
 			// for the way (5 a metre) and a little more (holding the use key
 			// does not end the cloak); it lay "down until it stops" at energy
@@ -5418,7 +9802,26 @@ namespace
 						s_bot.cloakEscape = false;
 					s_bot.reviveSince = -1;
 					HoldUse(pMe, false, 0);
-					if (Dist2D(pos, bombAt) < 10.0f)
+					// (a cover held to him, away from it, rather than the open: it
+					// waited in their sight, the review. One by it - given while
+					// the car was still whole - is none: it held one by the jeep,
+					// unused, and asked for no other; 7.5 m: the host's are 8 m off
+					// it, rounded)
+					if (s_bot.haveCover && Dist2D(s_bot.cover, bombAt) < 7.5f)
+					{
+						Event("its cover is %.1f m from %s, shot almost to pieces: another one", Dist2D(s_bot.cover, bombAt), pBomb->GetEntity()->GetName());
+						s_bot.haveCover = false;
+					}
+					if (pEnemy && !s_bot.haveCover)
+						AskCover(pEnemy);
+					if (pEnemy && s_bot.haveCover && FightFromCover(pMe, pos, pEnemy))
+					{
+						FightStep(pMe, eye, pEnemy);
+						s_bot.doing.Format("in cover away from %s by %s", pBomb->GetEntity()->GetName(), pDowned->GetEntity()->GetName());
+						return;
+					}
+					// (away from it, not off its tether to him)
+					if (Dist2D(pos, bombAt) < 10.0f && (Dist2D(pos, bombAt) < 6.0f || s_tetherRadius <= 0.0f || Dist2D(pos, s_tether) < s_tetherRadius - 1.0f))
 					{
 						Vec3 away = pos - bombAt;
 						away.z = 0;
@@ -5463,25 +9866,56 @@ namespace
 			}
 			else if (!atBody)
 			{
+				s_mayVault = true;
 				MoveTo(pMe, body, 0.9f, !pEnemy && !cloakedWay, false, pDowned->GetEntity()->GetName());
+				s_mayVault = false;
 				s_bot.reviveSince = -1;
+				// no nearer to him for long - no way its body walks there: up the rise by
+				// Tank's AA gun it climbed and slid back for a minute, the host lying up
+				// there till the user quit, 2026-11-02 - put next to him, as the host's
+				// game puts it by one it could not revive for long
+				if (!OldMove())
+				{
+					const float now = Now();
+					if (s_walk.reviveFor != pDowned->GetEntity()->GetName() || now - s_walk.reviveSeen > 2.0f || d < s_walk.reviveBest - 3.0f)
+					{
+						s_walk.reviveFor = pDowned->GetEntity()->GetName();
+						s_walk.reviveBest = d;
+						s_walk.reviveBestAt = now;
+					}
+					s_walk.reviveSeen = now;
+					if (now - s_walk.reviveBestAt > 30.0f && d > 6.0f)
+					{
+						Event("no nearer to %s lying %.0f m off for %.0f s (no way for its body there): put next to him", pDowned->GetEntity()->GetName(), d, now - s_walk.reviveBestAt);
+						Ask(4, pDowned->GetEntity()->GetName());
+						s_walk.reviveBestAt = now;
+					}
+				}
+				// (the climb has the view while it climbs: over a fence it faces across
+				// it, and it jumps only so; looking at the body it stood there, the review)
+				const bool climbing = s_bot.climbUntil > 0.0f;
 				if (cloakedWay)
 				{
 					Fire(pMe, false);
 					HoldUse(pMe, false, 0);
-					LookAt(eye, body + Vec3(0, 0, 1.2f), 6.0f);
+					// (at the body only close by or in a straight walk: the way there went
+					// north first with him south, it walked it backwards, 2026-11-02)
+					if (!climbing && (d < 8.0f || s_bot.toClear || OldMove()))
+						LookAt(eye, body + Vec3(0, 0, 1.2f), 6.0f);
 					s_bot.doing.Format("to %s cloaked (%.0f m)", pDowned->GetEntity()->GetName(), d);
 				}
 				else if (pEnemy)
 				{
-					FightStep(pMe, eye, pEnemy);
+					if (!climbing)
+						FightStep(pMe, eye, pEnemy);
 					s_bot.doing.Format("making its way to %s (%.0f m), fighting %s", pDowned->GetEntity()->GetName(), d, pEnemy->GetEntity()->GetName());
 				}
 				else
 				{
 					Fire(pMe, false);
 					HoldUse(pMe, false, 0);
-					LookAt(eye, body + Vec3(0, 0, 1.2f), 6.0f);
+					if (!climbing && (d < 8.0f || s_bot.toClear || OldMove()))
+						LookAt(eye, body + Vec3(0, 0, 1.2f), 6.0f);
 					s_bot.doing.Format("running to revive %s (%.0f m)", pDowned->GetEntity()->GetName(), d);
 				}
 			}
@@ -5657,10 +10091,20 @@ namespace
 					// in only when the vehicle is far off (it drove away)
 					const Vec3 at = pLeaderVehicle->GetEntity()->GetWorldPos();
 					const float d = Dist2D(at, pos);
-					if (d < 5.0f || d > 80.0f)
+					// (its gun is the companion's seat: from anywhere - a VTOL is
+					// not there to walk to)
+					const bool crewed = CrewSeatFor(pLeaderVehicle);
+					if (d < 5.0f || d > 80.0f || crewed)
 					{
 						Ask(3, pLeaderVehicle->GetEntity()->GetName());
 						s_bot.doing.Format("getting into %s's vehicle", pLeader->GetEntity()->GetName());
+						// (no climb onto it, armor: SuitStep, the follow case)
+						if (d < 5.0f || crewed)
+						{
+							s_boardingAt = Now();
+							s_bot.climbUntil = 0.0f;
+							s_bot.strengthJumpAt = -1.0f;
+						}
 					}
 					else
 					{
@@ -5670,10 +10114,25 @@ namespace
 					}
 				}
 			}
+			else if (pMyVehicle && pMyVehicle == pLeaderVehicle && CrewOf(pMyVehicle))
+			{
+				// (in his vehicle, not at its gun: to the gun)
+				IVehicleSeat* pSeatNow = pMyVehicle->GetSeatForPassenger(pMe->GetEntityId());
+				if (pSeatNow && !(pSeatNow->IsGunner() && !pSeatNow->IsDriver()))
+					Ask(3, pMyVehicle->GetEntity()->GetName());
+			}
 			else if (pMyVehicle && !pLeaderVehicle)
 			{
-				Ask(2, "");
-				s_bot.doing = "getting out of the vehicle";
+				// (at the gun of his own vehicle, as the story's soldier stays
+				// there when he gets out: while he is near and nobody is down)
+				IVehicleSeat* pSeatNow = pMyVehicle->GetSeatForPassenger(pMe->GetEntityId());
+				const bool stays = CrewOf(pMyVehicle) && pSeatNow && pSeatNow->IsGunner() && !pSeatNow->IsDriver() && pLeader->GetHealth() > 0
+					&& pLeader->GetEntity()->GetWorldPos().GetDistance(pos) < 40.0f && !DownedTeammate(pMe, pos, 2000.0f);
+				if (!stays)
+				{
+					Ask(2, "");
+					s_bot.doing = "getting out of the vehicle";
+				}
 			}
 		}
 		if (pMyVehicle && pMyVehicle->IsDestroyed())
@@ -5736,6 +10195,44 @@ namespace
 		// ---- fighting
 		const bool fights = s_bot.fireAtWill || s_bot.order == eO_Attack;
 		EntityId enemy = fights ? PickEnemy(pMe, eye, s_bot.order == eO_Attack ? 150.0f : 80.0f) : 0;
+		// an enemy an objective wants dead (the one its marker is on), within
+		// 100 m of the one it follows and none other in its sight: after him
+		// (it helps with the objectives, it does not only guard); following
+		// as before once he is dead, out of reach, or the leader drove off
+		// (in sight he stays the one it goes after: to him while far)
+		static EntityId s_chaseTold = 0;
+		EntityId chase = 0;
+		const bool mayChase = s_bot.fireAtWill && (s_bot.order == eO_Free || s_bot.order == eO_Follow) && pLeader && pLeader->GetHealth() > 0
+			&& !pLeader->GetLinkedVehicle() && Dist2D(pLeader->GetEntity()->GetWorldPos(), pos) < HEAVY_LEASH + 10.0f;
+		if (mayChase && (!enemy || enemy == s_chase))
+		{
+			float best = HEAVY_LEASH;
+			for (size_t i = 0; i < s_objTargets.size(); ++i)
+			{
+				IActor* pFoe = s_objTargets[i].vehicle ? 0 : ActorOf(s_objTargets[i].id);
+				if (!pFoe || !Hostile(pFoe) || pFoe->GetLinkedVehicle() || (enemy && pFoe->GetEntityId() != enemy))
+					continue;
+				// (not one it has no line of fire to: another enemy a while)
+				std::map<EntityId, float>::const_iterator noLine = s_footNoLineUntil.find(pFoe->GetEntityId());
+				if (noLine != s_footNoLineUntil.end() && Now() < noLine->second)
+					continue;
+				const float fromLead = Dist2D(pFoe->GetEntity()->GetWorldPos(), pLeader->GetEntity()->GetWorldPos());
+				if (fromLead < best)
+				{
+					best = fromLead;
+					chase = pFoe->GetEntityId();
+				}
+			}
+		}
+		if (chase && chase != s_chaseTold)
+		{
+			const SObjTarget* pObj = ObjectiveTarget(chase);
+			Event("goes after %s: objective %s wants him dead", NameOf(chase), pObj ? pObj->objective.c_str() : "?");
+			s_chaseTold = chase;
+		}
+		s_chase = chase;
+		if (chase)
+			enemy = chase;
 		if (enemy != s_bot.enemy)
 		{
 			if (s_bot.enemy)
@@ -5774,6 +10271,10 @@ namespace
 			return;
 		if (Survive(pMe, pos, eye, pEnemy))
 			return;
+		// the LAW or C4 at a vehicle: the enemy's, or one an objective wants
+		// destroyed
+		if (HeavyStep(pMe, pos, eye, s_thinkFrame))
+			return;
 		// a grenade at enemies standing together or hiding behind cover
 		// (not from its cloaked move: a throw costs it 100 energy or all)
 		if (!s_bot.cloakEscape && !(pMe->GetNanoSuit() && pMe->GetNanoSuit()->GetMode() == NANOMODE_CLOAK) && GrenadeStep(pMe, pos, eye, pEnemy))
@@ -5810,11 +10311,26 @@ namespace
 			const float toCover = s_bot.haveCover ? Dist2D(s_bot.cover, pos) : 10.0f;
 			// (with a cover known - the answer comes a moment after the hit -
 			// not to nowhere for 3 s, the review)
-			if (Now() - s_bot.hitAt < 2.0f && s_bot.haveCover && !inCoverNow && !s_bot.cloakEscape && !s_bot.retreating && toCover > 2.0f
-				&& Now() - s_bot.cloakSince > 6.0f && pEnemy->GetEntity()->GetWorldPos().GetDistance(pos) > 10.0f && fightEnergy >= CloakNeed(toCover) && CanCloak(pMe))
+			bool cloakOff = Now() - s_bot.hitAt < 2.0f && s_bot.haveCover && !inCoverNow && !s_bot.cloakEscape && !s_bot.retreating && toCover > 2.0f
+				&& Now() - s_bot.cloakSince > 6.0f && pEnemy->GetEntity()->GetWorldPos().GetDistance(pos) > 10.0f && fightEnergy >= CloakNeed(toCover) && CanCloak(pMe);
+			// (not from one it sees and shoots, its health good: it ran off cloaked
+			// at the first hit of one soldier, the user's game of 2026-11-03)
+			if (cloakOff && !OldTactics())
+			{
+				const float health = (float)pMe->GetHealth() / (float)max(1, pMe->GetMaxHealth());
+				const SFire fire = FireOn(pMe, eye, 3.0f, health, fightEnergy, pEnemy);
+				if (FightsBack(fire, health) && health >= 0.75f)
+				{
+					TellFightsBack(fire, health, fightEnergy, "cloaking off to a cover");
+					cloakOff = false;
+					s_fightsBackAt = Now();
+				}
+			}
+			if (cloakOff)
 			{
 				string why;
-				why.Format("hit in the open by %s, to cover %.0f m off", NameOf(LastShooter(2.0f)), toCover);
+				const EntityId by = LastShooter(2.0f);
+				why.Format("hit in the open by %s, to cover %.0f m off", by ? NameOf(by) : "one not known yet", toCover);
 				StartCloakedMove(pMe, s_bot.cover, why.c_str(), fightEnergy);
 			}
 			// spotted in the open (the soldiers' meter on it 85 and more) with
@@ -5859,8 +10375,39 @@ namespace
 		const bool fightsFromCover = aiming && pEnemy && s_bot.haveCover
 			&& (holdsNear || (s_bot.order != eO_Hold && s_bot.order != eO_Goto
 				&& (!pLeader || pLeader->GetHealth() <= 0 || Dist2D(s_bot.cover, pLeader->GetEntity()->GetWorldPos()) < 30.0f)));
-		if (fightsFromCover)
+		// (no enemy picked a moment - the one it fought out of its sight - the
+		// fight not over: it stays down in its cover, watching where he was. It
+		// went to and fro between its cover by the car and the host each time
+		// the gate's gunner was out of its sight, the user's game of 2026-10-26
+		// and companion-cover-behind-car)
+		const bool holdsCover = !fightsFromCover && !pEnemy && s_bot.haveCover && Dist2D(s_bot.cover, pos) < 4.0f && !CoverByWreck()
+			&& (Now() - s_bot.enemySeenAt < 8.0f || Now() - s_bot.hitAt < 8.0f)
+			&& s_bot.order != eO_Hold && s_bot.order != eO_Goto && s_bot.order != eO_Attack
+			&& (!pLeader || pLeader->GetHealth() <= 0 || Dist2D(s_bot.cover, pLeader->GetEntity()->GetWorldPos()) < 30.0f);
+		// (it chose to shoot back where it is: still a moment, not a run to its
+		// cover with every burst held by the run's spread, the review)
+		const bool standsToFight = !OldTactics() && aiming && pEnemy && !s_bot.cloakEscape && Now() - s_fightsBackAt < 2.0f
+			&& Now() - s_bot.enemySeenAt < 1.0f && !(s_bot.haveCover && Dist2D(s_bot.cover, pos) < 1.5f);
+		if (standsToFight)
+		{
+			s_ctl.moveDir.zero();
+			s_ctl.sprint = false;
+			s_bot.doing.Format("fights back at %s where it stands (health %d)", pEnemy->GetEntity()->GetName(), pMe->GetHealth());
+		}
+		else if (fightsFromCover)
 			FightFromCover(pMe, pos, pEnemy);
+		else if (holdsCover)
+		{
+			if (MoveTo(pMe, s_bot.cover, 0.8f, false, false, ""))
+			{
+				s_ctl.crouch = !(s_bot.coverProne || Now() < s_bot.proneUntil);
+				s_ctl.prone = !s_ctl.crouch;
+				if (IActor* pLast = ActorOf(s_bot.lastFought))
+					if (pLast->GetHealth() > 0)
+						LookAt(eye, pLast->GetEntity()->GetWorldPos() + Vec3(0, 0, 1.2f), 3.0f);
+			}
+			s_bot.doing.Format("in cover, the fight not over (%s out of sight)", NameOf(s_bot.lastFought));
+		}
 		else
 		switch (s_bot.order)
 		{
@@ -5884,11 +10431,42 @@ namespace
 				MoveTo(pMe, pEnemy->GetEntity()->GetWorldPos(), 20.0f, true, false, "");
 			break;
 		default:
+			// (by the leader's vehicle, the host seats it: it waits there, not
+			// walking on up to him seated in it - it climbed onto the car)
+			if (Now() - s_boardingAt < 0.5f)
+			{
+				s_ctl.moveDir.zero();
+				break;
+			}
+			// (after an enemy an objective wants dead: to him while he is out
+			// of its sight or farther than 45 m, there it stays - not back to
+			// the leader and at him again across one line)
+			if (chase && pEnemy)
+			{
+				if (pEnemy->GetEntity()->GetWorldPos().GetDistance(pos) > 45.0f || Now() - s_bot.enemySeenAt > 1.0f)
+					MoveTo(pMe, pEnemy->GetEntity()->GetWorldPos(), 20.0f, true, false, "");
+				else
+					s_ctl.moveDir.zero();
+				s_bot.doing.Format("going after %s (an objective's)", pEnemy->GetEntity()->GetName());
+				break;
+			}
 			if (pLeader && InGame(pLeader) && pLeader->GetHealth() > 0)
 			{
 				const Vec3 at = pLeader->GetEntity()->GetWorldPos();
+				// (up a watchtower, down from one: by its ladder)
+				{
+					const bool threatened = Now() - s_bot.hitAt < 6.0f || s_bot.retreating || (s_bot.enemy && Now() - s_bot.enemySeenAt < 8.0f);
+					if (LadderFollow(pMe, pos, pLeader, threatened || aiming))
+						break;
+				}
+				// (he is up on a roof, a van, a container: up to him or a spot below)
+				if (UpStep(pMe, pos, eye, pLeader, aiming, pEnemy))
+					break;
 				// in a fight it keeps a little more room
-				if (!MoveTo(pMe, at, aiming ? 10.0f : 4.0f, !aiming, true, pLeader->GetEntity()->GetName()))
+				// (runs after him also with an enemy picked when he is far and the enemy
+				// out of sight a while, not shot at: in Tank's fights it walked always)
+				const bool farRun = !OldMove() && Dist2D(at, pos) > 30.0f && Now() - s_walk.aimSeenAt > 3.0f && Now() - s_bot.hitAt > 3.0f;
+				if (!MoveTo(pMe, at, aiming ? 10.0f : 4.0f, !aiming || farRun, true, pLeader->GetEntity()->GetName()))
 				{
 					if (!aiming)
 						s_bot.doing.Format("following %s (%.0f m)", pLeader->GetEntity()->GetName(), Dist2D(at, pos));
@@ -5923,7 +10501,8 @@ namespace
 		// (SuitStep: by the guard, as on every way out of here)
 		// facing the way it walks when it has nobody to aim at (a climb faces
 		// what it climbs, also stepping back for a run)
-		if (!aiming && s_ctl.moveDir.GetLengthSquared() > 0.01f && s_bot.climbUntil <= 0.0f)
+		// (FaceStep on every way out of here; as before: the follow's only)
+		if (OldMove() && !aiming && s_ctl.moveDir.GetLengthSquared() > 0.01f && s_bot.climbUntil <= 0.0f)
 		{
 			s_ctl.look = true;
 			s_ctl.yaw = Yaw(s_ctl.moveDir);
@@ -5961,10 +10540,10 @@ namespace
 		static const char* modes[] = { "speed", "strength", "cloak", "armor" };
 		CNanoSuit* pSuit = pMe->GetNanoSuit();
 		string s;
-		s.Format(",\"me\":{\"name\":%s,\"health\":%d,\"maxHealth\":%d,\"down\":%s,\"suit\":%s,\"energy\":%.0f,\"weapon\":%s,\"clip\":%d,\"reserve\":%d,\"grenades\":%d,\"position\":%s,\"facing\":%s,\"vehicle\":%s}",
+		s.Format(",\"me\":{\"name\":%s,\"health\":%d,\"maxHealth\":%d,\"down\":%s,\"suit\":%s,\"energy\":%.0f,\"weapon\":%s,\"clip\":%d,\"reserve\":%d,\"grenades\":%d,\"rockets\":%d,\"c4\":%d,\"position\":%s,\"facing\":%s,\"vehicle\":%s}",
 			Esc(pMe->GetEntity()->GetName()).c_str(), pMe->GetHealth(), pMe->GetMaxHealth(), pMe->GetHealth() <= 0 ? "true" : "false",
 			Esc(pSuit && pSuit->GetMode() >= 0 && pSuit->GetMode() < 4 ? modes[pSuit->GetMode()] : "none").c_str(), pSuit ? pSuit->GetSuitEnergy() : 0.0f,
-			Esc(weapon.c_str()).c_str(), clip, reserve, Grenades(pMe), Vec(pos).c_str(), Esc(Compass(pMe->GetViewRotation().GetColumn1())).c_str(),
+			Esc(weapon.c_str()).c_str(), clip, reserve, Grenades(pMe), Rockets(pMe), Charges(pMe), Vec(pos).c_str(), Esc(Compass(pMe->GetViewRotation().GetColumn1())).c_str(),
 			pMe->GetLinkedVehicle() ? Esc(pMe->GetLinkedVehicle()->GetEntity()->GetName()).c_str() : "null");
 		j += s;
 		s.Format(",\"order\":{\"type\":%s,\"leader\":%s,\"target\":%s,\"fireAtWill\":%s,\"doing\":%s}",
@@ -6298,6 +10877,44 @@ namespace
 				Reply(id.c_str(), Ok(text.c_str()));
 			}
 		}
+		else if ((cmd == "law" || cmd == "c4" || cmd == "explosives") && pMe)
+		{
+			// law|c4|explosives [vehicle|best]: the LAW at it, C4 on it, or
+			// whichever fits (an enemy's vehicle or an objective's in reach)
+			const int rockets = Rockets(pMe), charges = Charges(pMe);
+			const int kind = cmd == "law" ? 1 : cmd == "c4" ? 2 : 0;
+			if ((kind == 1 && rockets <= 0) || (kind == 2 && charges <= 0) || rockets + charges <= 0)
+				Reply(id.c_str(), Fail(kind == 1 ? "it has no rockets" : kind == 2 ? "it has no C4" : "it has no rockets and no C4"));
+			else
+			{
+				s_heavy.ordered = true;
+				s_heavy.orderKind = kind;
+				s_heavy.orderTarget = (args.empty() || args == "best") ? string() : args;
+				s_heavy.orderAt = Now();
+				s_heavy.nextAt = 0.0f;
+				string text;
+				text.Format("%s %s as soon as it can (%d rocket(s), %d C4; it waits while one of its own is close to it)",
+					kind == 1 ? "fires the LAW at" : kind == 2 ? "plants C4 on" : "destroys", s_heavy.orderTarget.empty() ? "the best target" : s_heavy.orderTarget.c_str(), rockets, charges);
+				Reply(id.c_str(), Ok(text.c_str()));
+			}
+		}
+		else if (cmd == "detonate" && pMe)
+		{
+			if (!s_heavy.plantedOn)
+				Reply(id.c_str(), Fail("no C4 of its is planted"));
+			else
+			{
+				s_heavy.ordered = true;
+				s_heavy.orderKind = 3;
+				s_heavy.orderTarget = NameOf(s_heavy.plantedOn);
+				s_heavy.orderAt = Now();
+				s_heavy.nextAt = 0.0f;
+				s_heavy.scanAt = 0.0f;
+				string text;
+				text.Format("sets off the C4 on %s once 17 m from it and none of its own close to it", NameOf(s_heavy.plantedOn));
+				Reply(id.c_str(), Ok(text.c_str()));
+			}
+		}
 		else if (cmd == "grab" && pMe)
 		{
 			// grab <name|id|nearest>: picks it up and carries it (till "throw"
@@ -6618,8 +11235,9 @@ namespace
 		HANDLE thread;
 		int port;
 		volatile LONG toHost, toGame, loggedHost, loggedGame;
+		volatile LONG bytesToHost, bytesToGame, bigToHost, bigToGame;
 		volatile LONG dropBig;    // testing: the host's packets over 100 bytes are dropped (a join that stalls)
-		SLocalProxy(): game(INVALID_SOCKET), host(INVALID_SOCKET), haveGame(false), stop(false), thread(0), port(0), toHost(0), toGame(0), loggedHost(0), loggedGame(0), dropBig(0) {}
+		SLocalProxy(): game(INVALID_SOCKET), host(INVALID_SOCKET), haveGame(false), stop(false), thread(0), port(0), toHost(0), toGame(0), loggedHost(0), loggedGame(0), bytesToHost(0), bytesToGame(0), bigToHost(0), bigToGame(0), dropBig(0) {}
 	} s_proxy;
 
 	DWORD WINAPI ProxyThread(void*)
@@ -6645,6 +11263,9 @@ namespace
 					s_proxy.haveGame = true;
 					sendto(s_proxy.host, buf, n, 0, (const sockaddr*)&s_proxy.hostAddr, sizeof(s_proxy.hostAddr));
 					InterlockedIncrement(&s_proxy.toHost);
+					s_proxy.bytesToHost += n;
+					if (n > s_proxy.bigToHost)
+						s_proxy.bigToHost = n;
 				}
 			}
 			if (FD_ISSET(s_proxy.host, &r))
@@ -6656,6 +11277,9 @@ namespace
 				{
 					sendto(s_proxy.game, buf, n, 0, (const sockaddr*)&s_proxy.gameAddr, sizeof(s_proxy.gameAddr));
 					InterlockedIncrement(&s_proxy.toGame);
+					s_proxy.bytesToGame += n;
+					if (n > s_proxy.bigToGame)
+						s_proxy.bigToGame = n;
 				}
 			}
 		}
@@ -6702,6 +11326,7 @@ namespace
 		s_proxy.haveGame = false;
 		s_proxy.port = 0;
 		s_proxy.toHost = s_proxy.toGame = s_proxy.loggedHost = s_proxy.loggedGame = 0;
+		s_proxy.bytesToHost = s_proxy.bytesToGame = s_proxy.bigToHost = s_proxy.bigToGame = 0;
 	}
 
 	// the port the game connects to (0: none)
@@ -6803,6 +11428,10 @@ namespace
 	// cause=25". So only once the level loads, both back after)
 	// (That one frame a second was CrySystem's background pause, left out
 	// while a client joins now: see below)
+	bool s_joining = false;            // from the connect until its level is loaded
+	bool s_streamBroke = false;        // the channel ended with its stream broken while it joined (OnDisconnected)
+	const UINT EXIT_JOIN_BROKE = 4;    // its game's exit code then
+	const UINT EXIT_JOIN_STALLED = 3;  // ... the join stalled 3 times
 	const int JOIN_BREAK_FRAMES = 3;
 	ICVar* s_pBreakTimeout = 0;
 	int s_hostBreakTimeout = 140;      // the host's value
@@ -6963,6 +11592,82 @@ namespace
 		}
 	}
 
+	float s_lastJoinStep = -1.0f;      // the host: a channel's last step on its way into the game
+
+	// a channel on its way into the game: each change of its state, with the
+	// time (where a join waits; nothing more once it is in the game)
+	void LogChannels()
+	{
+		static float s_lookAt = 0.0f;
+		if (RealNow() < s_lookAt)
+			return;
+		s_lookAt = RealNow() + 0.1f;
+		struct SSeen { int state, code, connection, time, transition; float since; };
+		static std::map<int, SSeen> s_seen;
+		IGameFramework* pFramework = g_pGame->GetIGameFramework();
+		const bool server = gEnv->bServer && g_pGame->GetGameRules();
+		for (int id = 0; id <= (server ? 64 : 0); ++id)
+		{
+			INetChannel* pChannel = id ? pFramework->GetNetChannel((uint16)id) : (gEnv->bServer ? 0 : pFramework->GetClientChannel());
+			if (!pChannel || pChannel->IsLocal())
+			{
+				s_seen.erase(id);
+				continue;
+			}
+			const SSeen now = { (int)pChannel->GetContextViewState(), pChannel->GetContextViewStateDebugCode(), (int)pChannel->GetChannelConnectionState(),
+				pChannel->IsTimeReady() ? 1 : 0, pChannel->IsInTransition() ? 1 : 0, RealNow() };
+			std::map<int, SSeen>::iterator it = s_seen.find(id);
+			const bool first = it == s_seen.end();
+			if (first)
+				it = s_seen.insert(std::make_pair(id, now)).first;
+			SSeen& seen = it->second;
+			if (!first && seen.state >= eCVS_InGame && now.state >= eCVS_InGame)
+				continue;
+			if (first || seen.state != now.state || seen.code != now.code || seen.connection != now.connection || seen.time != now.time || seen.transition != now.transition)
+			{
+				CryLogAlways("[CoopJoin] channel %d (%s): state %d code %d connection %d time ready %d in transition %d, %.1f s after it came",
+					id, pChannel->GetName(), now.state, now.code, now.connection, now.time, now.transition, RealNow() - seen.since);
+				const float since = seen.since;
+				seen = now;
+				seen.since = since;
+				s_lastJoinStep = Now();
+			}
+		}
+	}
+
+	// testing (COOP_TEST_CVAR_COUNT=1 in the environment): each 5 s how often each
+	// console variable changed, and this game's time of day
+	struct SCvarCounter : public IConsoleVarSink
+	{
+		std::map<string, int> counts;
+		virtual bool OnBeforeVarChange(ICVar* pVar, const char* sNewValue) { return true; }
+		virtual void OnAfterVarChange(ICVar* pVar) { ++counts[pVar->GetName()]; }
+	} s_cvarCounter;
+
+	void LogCvarChanges()
+	{
+		static const bool s_on = getenv("COOP_TEST_CVAR_COUNT") != 0;
+		static float s_at = 0.0f;
+		if (!s_on || RealNow() < s_at)
+			return;
+		if (!s_at)
+			gEnv->pConsole->AddConsoleVarSink(&s_cvarCounter);
+		s_at = RealNow() + 5.0f;
+		string text;
+		for (std::map<string, int>::const_iterator it = s_cvarCounter.counts.begin(); it != s_cvarCounter.counts.end(); ++it)
+		{
+			string one;
+			one.Format(" %s %d", it->first.c_str(), it->second);
+			text += one;
+		}
+		s_cvarCounter.counts.clear();
+		ITimeOfDay* pTOD = gEnv->p3DEngine ? gEnv->p3DEngine->GetTimeOfDay() : 0;
+		ITimeOfDay::SAdvancedInfo info;
+		if (pTOD)
+			pTOD->GetAdvancedInfo(info);
+		CryLogAlways("[CoopJoin] time of day %.3f h, speed %.4f; console variables changed in 5 s:%s", pTOD ? pTOD->GetTime() : -1.0f, pTOD ? info.fAnimSpeed : 0.0f, text.c_str());
+	}
+
 	void UpdateCompanionGame()
 	{
 		// the window: named, and out of sight (the host does it too, at once)
@@ -7021,51 +11726,88 @@ namespace
 			s_serviceLogged = true;
 			CryLogAlways("[CoopAgent] the network service is ready (state %d), %.0f s after the start", (int)pService->GetState(), Uptime());
 		}
+		// the network's stream broke while it joined ("Failed ReconfigureObject 1",
+		// "Malformed packet"): the host's game has something this one cannot take.
+		// The host starts its game anew and says so; a new game gets in once that
+		// is gone (another checkpoint, another level), 5 starts with no way in and
+		// the host is told it cannot. (Broken once it is in: in again as it is, it
+		// keeps its orders; a game of the user's did on 2026-10-24)
+		if (s_streamBroke && s_pParent->GetIVal())
+		{
+			CryLogAlways("[CoopAgent] the network's stream broke while it joined: quitting, the host starts its game anew");
+			TerminateProcess(GetCurrentProcess(), EXIT_JOIN_BROKE);
+		}
 		// thrown out (the host loaded a checkpoint, its server restarted): in
-		// again soon, not after the handshake's long wait
+		// again soon, not after the handshake's long wait; through a new relay,
+		// a new address: the old one's kick comes back as the answer to the next
+		// connect, "No reason", and a channel the host still holds lets none
+		// through for up to 120 s (the user's game of 2026-11-01)
 		static bool s_wasIn = false;
+		static float s_renewAt = -1.0f;
 		const bool in = pFramework->GetClientChannel() != 0;
 		if (s_wasIn && !in)
 		{
 			CryLogAlways("[CoopAgent] out of the host's game: joining again in 5 s");
 			s_nextConnect = Now() + 5.0f;
+			s_renewAt = Now() + 1.0f;
 		}
 		s_wasIn = in;
 		// joining: from the connect until the level load after it is over
 		// (its player is there long before; no load within a minute: in)
 		static int s_joinPhase = 0;        // 0 out or in the game, 1 connected, 2 its level loads
 		static float s_connectedAt = 0.0f;
+		static float s_stepAt = 0.0f;      // the channel's last step of the join
+		static int s_stepCode = -1;
 		static bool s_wasJoined = false;
 		if (!in)
 			s_joinPhase = 0;
 		else if (!s_wasJoined && s_joinPhase == 0)
 		{
 			s_joinPhase = 1;
-			s_connectedAt = Now();
+			s_connectedAt = s_stepAt = RealNow();
+			s_stepCode = -1;
+		}
+		if (s_joinPhase == 1 && pFramework->GetClientChannel()->GetContextViewStateDebugCode() != s_stepCode)
+		{
+			s_stepCode = pFramework->GetClientChannel()->GetContextViewStateDebugCode();
+			s_stepAt = RealNow();
 		}
 		if (s_joinPhase == 1 && CoopAI::LevelLoading())
 			s_joinPhase = 2;
 		// connected, and its level never begins to load: a join that stalled
 		// in the network's setup (the channel up, both sides sending 44
 		// packets a second, nothing more for minutes; no timeout of the
-		// engine's ends it). Normal joins load within 9 s (110 of the
-		// autotester's): after 45 s out, a new relay, in again; the third
-		// time its game quits and the host starts it anew (the autotester,
-		// 2026-10-16: "the AI companion cannot join your game")
+		// engine's ends it). What counts is the time since the channel's last
+		// step: a slow join goes on, cut at a fixed 45 s from the connect it
+		// started anew and lost all it had done (2026-11-01: steps of up to 25 s,
+		// 135 s in all, 10 of 10 got in). After 90 s with no step out, a new
+		// relay, in again; the third time its game quits and the host starts it
+		// anew (the autotester, 2026-10-16: "the AI companion cannot join your game")
 		static int s_stalls = 0;
-		static float s_renewAt = -1.0f;
 		static ICVar* pNetLog = gEnv->pConsole->GetCVar("net_log");
-		if (s_joinPhase == 1 && !CoopAI::LevelLoading() && !pFramework->GetClientActor() && Now() - s_connectedAt > 45.0f)
+		// (testing: COOP_TEST_STALL_WAIT=<seconds> in its environment: a stalled join is given that long)
+		static const float s_stallWait = getenv("COOP_TEST_STALL_WAIT") ? (float)atof(getenv("COOP_TEST_STALL_WAIT")) : 90.0f;
+		if (s_joinPhase == 1)
+		{
+			static float s_relayLogAt = 0.0f;
+			if (RealNow() >= s_relayLogAt)
+			{
+				s_relayLogAt = RealNow() + 5.0f;
+				CryLogAlways("[CoopJoin] connected %.0f s, relay: to the host %d packets %d bytes (biggest %d), back %d packets %d bytes (biggest %d)",
+					RealNow() - s_connectedAt, (int)s_proxy.toHost, (int)s_proxy.bytesToHost, (int)s_proxy.bigToHost, (int)s_proxy.toGame, (int)s_proxy.bytesToGame, (int)s_proxy.bigToGame);
+			}
+		}
+		if (s_joinPhase == 1 && !CoopAI::LevelLoading() && !pFramework->GetClientActor() && RealNow() - s_stepAt > s_stallWait)
 		{
 			++s_stalls;
 			CryLogAlways("[CoopAgent] connected %.0f s and its level never began to load (relay %d to the host, %d back): out, a new relay, in again (%d)",
-				Now() - s_connectedAt, (int)s_proxy.toHost, (int)s_proxy.toGame, s_stalls);
+				RealNow() - s_connectedAt, (int)s_proxy.toHost, (int)s_proxy.toGame, s_stalls);
 			if (pNetLog)
 				pNetLog->Set(0);
 			if (s_stalls >= 3)
 			{
 				CryLogAlways("[CoopAgent] the join stalled 3 times: quitting, the host starts it again");
-				TerminateProcess(GetCurrentProcess(), 3);
+				TerminateProcess(GetCurrentProcess(), EXIT_JOIN_STALLED);
 			}
 			s_joinPhase = 0;
 			gEnv->pConsole->ExecuteString("disconnect");
@@ -7092,9 +11834,10 @@ namespace
 			if (pNetLog->GetIVal() != want && (want || pNetLog->GetIVal() == 2))
 				pNetLog->Set(want);
 		}
-		if ((s_joinPhase == 2 && !CoopAI::LevelLoading()) || (s_joinPhase == 1 && Now() - s_connectedAt > 60.0f))
+		if ((s_joinPhase == 2 && !CoopAI::LevelLoading()) || (s_joinPhase == 1 && pFramework->GetClientActor() && RealNow() - s_stepAt > 60.0f))
 			s_joinPhase = 0;
 		s_wasJoined = in && s_joinPhase == 0;
+		s_joining = s_joinPhase != 0;
 		UpdateBreakTimeout(s_joinPhase == 2);
 		bool hostReady = true;
 		if (const int parent = s_pParent->GetIVal())
@@ -7183,12 +11926,22 @@ namespace
 			return false;
 		if (WaitForSingleObject(s_proc.hProcess, 0) == WAIT_OBJECT_0)
 		{
+			DWORD code = 0;
+			const bool joinBroke = GetExitCodeProcess(s_proc.hProcess, &code) && (code == EXIT_JOIN_BROKE || code == EXIT_JOIN_STALLED);
 			UnhookWindows();
 			CloseHandle(s_proc.hProcess);
 			CloseHandle(s_proc.hThread);
 			memset(&s_proc, 0, sizeof(s_proc));
 			CryLogAlways("[CoopAgent] the AI companion's game ended");
 			s_restartAt = Now() + 10.0f;
+			if (joinBroke && s_starts < 5)
+			{
+				string text;
+				text.Format("AI companion could not get in: its game starts again (try %d of 5)", s_starts + 1);
+				CryLogAlways("[CoopAgent] the host is told: %s", text.c_str());
+				if (CHUD* pHUD = g_pGame->GetHUD())
+					pHUD->DisplayTempFlashText(text.c_str(), 6.0f, ColorF(1.0f, 0.5f, 0.35f));
+			}
 			return false;
 		}
 		return true;
@@ -7388,6 +12141,7 @@ namespace
 			CryLogAlways("[CoopAgent] the AI companion's game could not be started (error %u)", (unsigned)GetLastError());
 			memset(&s_proc, 0, sizeof(s_proc));
 			s_restartAt = Now() + 30.0f;
+			++s_starts;
 			return;
 		}
 		if (const DWORD_PTR cpus = CompanionCpus())
@@ -7480,7 +12234,10 @@ namespace
 	}
 
 	float s_readySince = -1.0f;    // when the host's game became ready (-1: not ready)
+	float s_joinableSince = -1.0f; // ... after its last load or level change: a checkpoint saved, a death, a scene keep nobody out
+	bool s_worldChanged = true;    // a load or a level change since
 	float s_lastInGame = -1.0f;    // when the companion's player was last seen in the host's game
+	int s_failureTold = 0;         // the state whose message TellFailure has given (0: none)
 
 	void SetHostReady(bool ready)
 	{
@@ -7488,9 +12245,23 @@ namespace
 		if ((int)ready == s_written)
 			return;
 		s_written = ready;
+		static float s_notReadySince = -1.0f;
 		s_readySince = ready ? Now() : -1.0f;
 		if (ready)
 		{
+			// (a game not in yet cannot connect meanwhile: that time does not
+			// count, and the clock goes on from where it was, see CompanionSeconds)
+			if (s_notReadySince >= 0.0f)
+			{
+				const float paused = Now() - s_notReadySince;
+				s_joinableSince = std::min(s_joinableSince + paused, Now());
+				s_startedAt = std::min(s_startedAt + paused, Now());
+				s_lastInGame = std::min(s_lastInGame + paused, Now());
+				s_lastJoinStep = std::min(s_lastJoinStep + paused, Now());
+			}
+			if (s_worldChanged)
+				s_joinableSince = Now();
+			s_worldChanged = false;
 			if (FILE* f = _wfopen(ReadyFile().c_str(), L"wb"))
 			{
 				fprintf(f, "%u", (unsigned)GetCurrentProcessId());
@@ -7498,15 +12269,18 @@ namespace
 			}
 		}
 		else
+		{
+			s_notReadySince = Now();
 			DeleteFileW(ReadyFile().c_str());
+		}
 	}
 
 	// the host is told on the screen when the companion cannot join (not
-	// only in the co-op menu), once per failure
+	// only in the co-op menu), once per failure; the 5 starts used up are told
+	// even after a start's own "cannot join"
 	void TellFailure()
 	{
 		static float s_nextCheck = 0.0f;
-		static bool s_told = false;
 		if (Now() < s_nextCheck)
 			return;
 		s_nextCheck = Now() + 1.0f;
@@ -7515,21 +12289,28 @@ namespace
 		if (!failed)
 		{
 			if (state == 2)
-				s_told = false;
+				s_failureTold = 0;
 			return;
 		}
-		if (s_told)
+		if (s_failureTold == state)
 			return;
-		s_told = true;
+		// (a scene that hides the HUD: not drawn, told when it is over)
+		CHUD* pHUD = g_pGame->GetHUD();
+		if (pHUD && pHUD->IsInCinematic())
+			return;
+		s_failureTold = state;
 		const char* text = state == 3
-			? "AI companion cannot join: its game did not start. Esc > Co-op game: turn it off and on"
+			? "AI companion cannot join: its game started 5 times and did not get in. Esc > Co-op game: turn it off and on"
 			: "AI companion cannot join your game. Esc > Co-op game: turn it off and on";
 		CryLogAlways("[CoopAgent] told the host: %s", text);
-		if (CHUD* pHUD = g_pGame->GetHUD())
+		if (pHUD)
 			pHUD->DisplayTempFlashText(text, 10.0f, ColorF(1.0f, 0.5f, 0.35f));
 	}
 
 	void UpdatePendingEnters();
+
+	void SendVehicleDamage();
+	void RestoreCrew();
 
 	void UpdateHost()
 	{
@@ -7554,6 +12335,11 @@ namespace
 		}
 		const bool hosting = gEnv->bServer && gEnv->bMultiplayer && CoopAI::IsCoopSession();
 		const bool want = s_pCompanion->GetIVal() != 0 && hosting;
+		if (hosting)
+		{
+			SendVehicleDamage();
+			RestoreCrew();
+		}
 		SetHostReady(want && HostWorldReady());
 		if (want)
 		{
@@ -7569,7 +12355,10 @@ namespace
 		if (!Running())
 		{
 			if (!s_pCompanion->GetIVal())
+			{
 				s_starts = 0;
+				s_failureTold = 0;
+			}
 			return;
 		}
 		// turned off: at once; not hosting: after a while (a level change)
@@ -7586,9 +12375,71 @@ namespace
 	// the AI navigation's way from one point to another, as the soldiers
 	// find theirs: A* over its graph (the outdoor triangles, the indoor
 	// waypoints), then straightened where a straight walk is valid
+	// a link of the outdoor navigation up a slope too steep for a player's body
+	// (the terrain's, TerrainWalkable: the soldiers' navigation leaves slope out).
+	// Under the rock below Tank's AA gun the host's way went straight up a face of
+	// 45-68 degrees; the companion pressed against it for a minute and never got
+	// to the host lying up there, the user's game of 2026-11-02. Looked at once a
+	// link a level
+	// up from p to q too steep for the body: a rise of 1.5 m over 1.5 m (45
+	// degrees, where it slides) anywhere on the terrain between, unless a floor
+	// stands over it there (stairs, a deck, a bridge: a static hit facing up)
+	bool SlopeTooSteep(const Vec3& p, const Vec3& q)
+	{
+		I3DEngine* p3D = gEnv->p3DEngine;
+		if (!p3D || q.z - p.z < 1.0f)
+			return false;
+		Vec3 dir = q - p;
+		dir.z = 0.0f;
+		const float len = dir.GetLength();
+		if (len < 1.5f)
+			return false;
+		dir /= len;
+		const int back = 3;
+		float zs[128];
+		const int steps = std::min(127, (int)(len / 0.5f));
+		zs[0] = p3D->GetTerrainElevation(p.x, p.y);
+		const float top = std::max(p.z, q.z) + 2.5f;
+		for (int k = 1; k <= steps; ++k)
+		{
+			const Vec3 at = p + dir * (0.5f * (float)k);
+			zs[k] = p3D->GetTerrainElevation(at.x, at.y);
+			if (k >= back && zs[k] - zs[k - back] > 1.5f)
+			{
+				ray_hit hit;
+				if (!gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(at.x, at.y, top), Vec3(0, 0, zs[k] + 0.1f - top), ent_static, WALK_GEOM, &hit, 1) || hit.n.z < 0.7f)
+					return true;
+			}
+		}
+		return false;
+	}
+
+	bool SteepLink(IGraph* pGraph, unsigned link, const Vec3& p, const Vec3& q)
+	{
+		static std::map<unsigned, bool> s_links;
+		static IGraph* s_graph = 0;
+		static string s_level;
+		const char* level = g_pGame ? g_pGame->GetIGameFramework()->GetLevelName() : 0;
+		if (s_graph != pGraph || s_level != (level ? level : ""))
+		{
+			s_links.clear();
+			s_graph = pGraph;
+			s_level = level ? level : "";
+		}
+		std::map<unsigned, bool>::const_iterator it = s_links.find(link);
+		if (it != s_links.end())
+			return it->second;
+		const bool steep = SlopeTooSteep(p, q);
+		s_links[link] = steep;
+		return steep;
+	}
+
+	int s_steepLeftOut = 0;     // the last FindPath: links up a slope left out (-1: none, only up a slope)
+
 	bool FindPath(const Vec3& from, const Vec3& to, std::vector<Vec3>& out)
 	{
 		out.clear();
+		s_steepLeftOut = 0;
 		IAISystem* pAI = gEnv->pAISystem;
 		IGraph* pGraph = pAI ? pAI->GetNodeGraph() : 0;
 		if (!pGraph)
@@ -7616,44 +12467,75 @@ namespace
 		std::priority_queue<SOpen> open;
 		std::map<GraphNode*, SSeen> seen;
 		const Vec3 goalPos = pGraph->GetNodePos(pGoal);
-		const SSeen s0 = { 0.0f, 0, false };
-		seen[pStart] = s0;
-		const SOpen o0 = { pGraph->GetNodePos(pStart).GetDistance(goalPos), pStart };
-		open.push(o0);
 		bool found = false;
-		for (int n = 0; !open.empty() && n < 40000; ++n)
+		// (first without the links up a slope too steep to walk; none then: with
+		// them, as the soldiers go - a strength jump, a climb may get it up)
+		int steep = 0;
+		// (a search without the slopes that found nothing: not again for that pair for a while)
+		static std::map<std::pair<unsigned, unsigned>, float> s_slopeNone;
+		const std::pair<unsigned, unsigned> pair(a, b);
+		std::map<std::pair<unsigned, unsigned>, float>::const_iterator none = s_slopeNone.find(pair);
+		const bool skipSlope = none != s_slopeNone.end() && gEnv->pTimer->GetCurrTime() - none->second < 10.0f && gEnv->pTimer->GetCurrTime() >= none->second;
+		bool cutOff = false;
+		for (int pass = OldMove() || skipSlope ? 1 : 0; pass < 2 && !found; ++pass)
 		{
-			const SOpen cur = open.top();
-			open.pop();
-			SSeen& sc = seen[cur.pNode];
-			if (sc.closed)
-				continue;
-			sc.closed = true;
-			if (cur.pNode == pGoal)
+			while (!open.empty())
+				open.pop();
+			seen.clear();
+			const SSeen s0 = { 0.0f, 0, false };
+			seen[pStart] = s0;
+			const SOpen o0 = { pGraph->GetNodePos(pStart).GetDistance(goalPos), pStart };
+			open.push(o0);
+			// (the slope's search shorter: one that finds nothing is a host's hitch each ask)
+			int n = 0;
+			for (; !open.empty() && n < (pass ? 40000 : 8000); ++n)
 			{
-				found = true;
-				break;
+				const SOpen cur = open.top();
+				open.pop();
+				SSeen& sc = seen[cur.pNode];
+				if (sc.closed)
+					continue;
+				sc.closed = true;
+				if (cur.pNode == pGoal)
+				{
+					found = true;
+					break;
+				}
+				const Vec3 p = pGraph->GetNodePos(cur.pNode);
+				const bool outdoor = (pGraph->GetNavType(cur.pNode) & IAISystem::NAV_TRIANGULAR) != 0;
+				const unsigned links = pGraph->GetNumNodeLinks(cur.pNode);
+				for (unsigned i = 0; i < links; ++i)
+				{
+					const unsigned link = pGraph->GetGraphLink(cur.pNode, i);
+					if (pGraph->GetRadiusFromLink(link) < radius)
+						continue;
+					GraphNode* pNext = pGraph->GetNextNode(link);
+					if (!pNext || !(pGraph->GetNavType(pNext) & mask))
+						continue;
+					const Vec3 q = pGraph->GetNodePos(pNext);
+					if (!pass && outdoor && (pGraph->GetNavType(pNext) & IAISystem::NAV_TRIANGULAR) && q.z - p.z >= 1.0f && SteepLink(pGraph, link, p, q))
+					{
+						++steep;
+						continue;
+					}
+					const float g = sc.g + p.GetDistance(q);
+					std::map<GraphNode*, SSeen>::iterator it = seen.find(pNext);
+					if (it != seen.end() && (it->second.closed || it->second.g <= g))
+						continue;
+					const SSeen sn = { g, cur.pNode, false };
+					seen[pNext] = sn;
+					const SOpen on = { g + q.GetDistance(goalPos), pNext };
+					open.push(on);
+				}
 			}
-			const Vec3 p = pGraph->GetNodePos(cur.pNode);
-			const unsigned links = pGraph->GetNumNodeLinks(cur.pNode);
-			for (unsigned i = 0; i < links; ++i)
+			if (!pass && !found)
 			{
-				const unsigned link = pGraph->GetGraphLink(cur.pNode, i);
-				if (pGraph->GetRadiusFromLink(link) < radius)
-					continue;
-				GraphNode* pNext = pGraph->GetNextNode(link);
-				if (!pNext || !(pGraph->GetNavType(pNext) & mask))
-					continue;
-				const Vec3 q = pGraph->GetNodePos(pNext);
-				const float g = sc.g + p.GetDistance(q);
-				std::map<GraphNode*, SSeen>::iterator it = seen.find(pNext);
-				if (it != seen.end() && (it->second.closed || it->second.g <= g))
-					continue;
-				const SSeen sn = { g, cur.pNode, false };
-				seen[pNext] = sn;
-				const SOpen on = { g + q.GetDistance(goalPos), pNext };
-				open.push(on);
+				cutOff = n >= 8000;
+				s_slopeNone[pair] = gEnv->pTimer->GetCurrTime();
+				if (s_slopeNone.size() > 200)
+					s_slopeNone.clear();
 			}
+			s_steepLeftOut = found ? (pass && !OldMove() ? (cutOff ? -2 : -1) : steep) : 0;
 		}
 		if (!found)
 			return false;
@@ -7675,11 +12557,17 @@ namespace
 				// the navigation leaves out fence posts, bins, rocks a little
 				// off its edges: the body is swept along too (a few times a
 				// way: they are not cheap)
-				if (pAI->IsSegmentValid(mask, radius, at, end, type) && (sweeps <= 0 || (--sweeps, ClearWay(0, at, end))))
+				if (pAI->IsSegmentValid(mask, radius, at, end, type) && (OldMove() || !SlopeTooSteep(at, end)) && (sweeps <= 0 || (--sweeps, ClearWay(0, at, end))))
 				{
 					reach = j;
 					break;
 				}
+			}
+			// (the start triangle's middle up a slope from where it stands: not a point of it)
+			if (reach == 0 && i == 0 && !OldMove() && SlopeTooSteep(from, nodes[0]) && nodes.size() > 1)
+			{
+				i = 1;
+				continue;
 			}
 			out.push_back(nodes[reach]);
 			at = nodes[reach];
@@ -7688,11 +12576,12 @@ namespace
 		return !out.empty();
 	}
 
-	// solid between two points (leaves and grass are not)
-	bool SolidBetween(const Vec3& a, const Vec3& b, IPhysicalEntity** pSkip, int nSkip)
+	// solid between two points (leaves and grass are not; for a cover nor
+	// what rounds fly through: a railing hid it from nobody's rounds)
+	bool SolidBetween(const Vec3& a, const Vec3& b, IPhysicalEntity** pSkip, int nSkip, int mode = eT_Fire)
 	{
 		ray_hit hit;
-		return FirstBlock(a, b - a, ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid, pSkip, nSkip, hit);
+		return FirstBlock(a, b - a, ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid, pSkip, nSkip, hit, mode);
 	}
 
 	// how it fights from a place: 0 standing up, 1 leaning out to the left,
@@ -7701,15 +12590,18 @@ namespace
 	{
 		// (the gun's height: the eyes over the top and the gun below it was
 		// no shot, all into the cover)
-		if (!SolidBetween(p + Vec3(0, 0, 1.4f), at, pSkip, nSkip))
+		// (its eyes and its rounds both: a railing the rounds pass, a grate its
+		// eyes see through, the review)
+		auto clearLine = [&](const Vec3& from) { return !SolidBetween(from, at, pSkip, nSkip, eT_See) && !SolidBetween(from, at, pSkip, nSkip, eT_Shoot); };
+		if (clearLine(p + Vec3(0, 0, 1.4f)))
 			return 0;
 		Vec3 to = at - p;
 		to.z = 0;
 		to.NormalizeSafe(Vec3(0, 1, 0));
 		const Vec3 left(-to.y, to.x, 0);
-		if (!SolidBetween(p + Vec3(0, 0, 1.35f) + left * 0.4f, at, pSkip, nSkip))
+		if (clearLine(p + Vec3(0, 0, 1.35f) + left * 0.4f))
 			return 1;
-		if (!SolidBetween(p + Vec3(0, 0, 1.35f) - left * 0.4f, at, pSkip, nSkip))
+		if (clearLine(p + Vec3(0, 0, 1.35f) - left * 0.4f))
 			return 2;
 		return 3;
 	}
@@ -7733,10 +12625,15 @@ namespace
 	// it can walk to (the AI navigation's way)
 	// (the first hard of named must not see the place; tetherRadius > 0: none
 	// farther from tether; prone: the place hides it only lying down)
+	// (coop_test_cover's "old": the places as they were before 2026-10-26 - no
+	// test that a body fits there, none along parked vehicles, the AI
+	// navigation's way past a vehicle)
+	bool s_coverOldRules = false;
+
 	bool FindCover(IActor* pAgent, const std::vector<IActor*>& named, int hard, const Vec3& tether, float tetherRadius,
-		std::vector<Vec3>& path, Vec3& cover, int& peek, bool& prone)
+		const std::vector<Vec3>& avoid, std::vector<Vec3>& path, Vec3& cover, int& peek, bool& prone, const Vec3* pFrom = 0)
 	{
-		Vec3 from = pAgent->GetEntity()->GetWorldPos();
+		Vec3 from = pFrom ? *pFrom : pAgent->GetEntity()->GetWorldPos();
 		prone = false;
 		// (its feet on the ground below it: put back 6 m up after "falling
 		// through the ground", every place round it was too far down and the
@@ -7786,7 +12683,7 @@ namespace
 		std::vector<Vec3> wrecks;
 		IVehicleIteratorPtr pVehicles = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
 		while (IVehicle* pVehicle = pVehicles->Next())
-			if (!pVehicle->IsDestroyed() && pVehicle->GetDamageRatio() > 0.5f && pVehicle->GetEntity()->GetWorldPos().GetDistance(from) < 45.0f)
+			if (!pVehicle->IsDestroyed() && Wear(pVehicle) > 0.5f && pVehicle->GetEntity()->GetWorldPos().GetDistance(from) < 45.0f)
 				wrecks.push_back(pVehicle->GetEntity()->GetWorldPos());
 		IActor* pHost = g_pGame->GetIGameFramework()->GetClientActor();
 		const Vec3 host = pHost ? pHost->GetEntity()->GetWorldPos() : from;
@@ -7807,39 +12704,79 @@ namespace
 		// best, every fall back was a run of 4 m and more under fire)
 		static const float s_radii[] = { 0.0f, 2.0f, 4.0f, 7.0f, 11.0f, 15.0f, 20.0f, 25.0f, 30.0f };
 		hard = max(1, min(hard, (int)eyes.size()));
-		for (int r = 0; r < 9; ++r)
-			for (int k = 0; k < (r == 0 ? 1 : r == 1 ? 12 : 24); ++k)
+		// (what a body stands in the way of there: the level, vehicles and
+		// other heavy things; not itself, loose light things, bodies lying)
+		std::vector<IPhysicalEntity*> bodySkip(skip, skip + nSkip);
+		{
+			IPhysicalEntity** list = 0;
+			const int count = gEnv->pPhysicalWorld->GetEntitiesInBox(from - Vec3(33.0f, 33.0f, 5.0f), from + Vec3(33.0f, 33.0f, 5.0f), list, ent_rigid | ent_sleeping_rigid);
+			for (int i = 0; i < count; ++i)
+				if (!Heavy(list[i]) || list[i]->GetType() == PE_ARTICULATED)
+					bodySkip.push_back(list[i]);
+		}
+		// one place looked at (its ground found)
+		auto consider = [&](const Vec3& p, float radius)
+		{
+			// (held to a downed teammate: none farther from him)
+			if (tetherRadius > 0.0f && Dist2D(p, tether) > tetherRadius)
+				return;
+			// (a cover it gave up a moment ago: not again, nor 2 m round it -
+			// the first ring, behind the same railing; where it stands only when
+			// it is still in that cover)
+			for (size_t b = 0; b < avoid.size(); ++b)
+				if (Dist2D(p, avoid[b]) < (radius > 0.0f ? 2.0f : 1.0f) && fabsf(p.z - avoid[b].z) < 2.0f)
+					return;
+			// not next to any of them (it fell back from 13 m to 1 m of a
+			// shotgunner), nor next to a wreck to be
+			bool close = false;
+			for (size_t e = 0; e < feet.size() && !close; ++e)
+				close = Dist2D(p, feet[e]) < 8.0f;
+			for (size_t w = 0; w < wrecks.size() && !close; ++w)
+				close = Dist2D(p, wrecks[w]) < 8.0f;
+			if (close)
+				return;
+			// a body fits there: no place inside a parked vehicle (the ground
+			// under it is no place to stand, and from inside it every ray ends
+			// in its body - "hidden" from everybody. At the gate it was given
+			// the middle of the LTV it had just left, could not get in there
+			// and went to and fro at its side, the user's game of 2026-10-26),
+			// nor inside a wall or a rock
+			for (int b = 0; b < 2 && !s_coverOldRules; ++b)
 			{
-				const float a = k * gf_PI2 / (r == 1 ? 12.0f : 24.0f);
-				Vec3 p = from + Vec3(cosf(a), sinf(a), 0) * s_radii[r];
-				// (held to a downed teammate: none farther from him)
-				if (tetherRadius > 0.0f && Dist2D(p, tether) > tetherRadius)
-					continue;
-				// the ground there (not on a roof, not down a cliff)
-				ray_hit hit;
-				if (!gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(p.x, p.y, from.z + 3.0f), Vec3(0, 0, -8.0f),
-					ent_static | ent_terrain, rwi_stop_at_pierceable | rwi_colltype_any, &hit, 1, skip, nSkip))
-					continue;
-				p = hit.pt;
-				if (fabsf(p.z - from.z) > 3.0f)
-					continue;
-				// not next to any of them (it fell back from 13 m to 1 m of a
-				// shotgunner), nor next to a wreck to be
-				bool close = false;
-				for (size_t e = 0; e < feet.size() && !close; ++e)
-					close = Dist2D(p, feet[e]) < 8.0f;
-				for (size_t w = 0; w < wrecks.size() && !close; ++w)
-					close = Dist2D(p, wrecks[w]) < 8.0f;
-				if (close)
-					continue;
-				// hidden: solid between each of their eyes and a crouching
-				// head there. Those who hit it a moment ago (the first hard
-				// named) must all be hidden from, the others count; seen by
-				// one of those, no more rays for this spot. Not hidden so:
-				// lying down (a head 0.4 m up), a second choice
-				int seenBy = 0;
-				bool hardSees = false;
-				for (size_t e = 0; e < eyes.size() && !hardSees; ++e)
+				primitives::sphere ball;
+				ball.center = p + Vec3(0, 0, b ? 1.15f : 0.65f);
+				ball.r = 0.28f;
+				if (gEnv->pPhysicalWorld->PrimitiveWorldIntersection(ball.type, &ball, Vec3(ZERO), ent_static | ent_rigid | ent_sleeping_rigid, 0, 0,
+					WALK_GEOM, 0, 0, 0, bodySkip.empty() ? 0 : &bodySkip[0], (int)bodySkip.size()) > 0.0f)
+					return;
+			}
+			// hidden: solid between each of their eyes and a crouching
+			// head there. Those who hit it a moment ago (the first hard
+			// named) must all be hidden from, the others count; seen by
+			// one of those, no more rays for this spot. Not hidden so:
+			// lying down (a head 0.4 m up), a second choice
+			int seenBy = 0;
+			bool hardSees = false;
+			for (size_t e = 0; e < eyes.size() && !hardSees; ++e)
+			{
+				IPhysicalEntity* skipE[2];
+				int nE = 0;
+				if (nSkip)
+					skipE[nE++] = skip[0];
+				if (rides[e])
+					skipE[nE++] = rides[e];
+				// (those who hit it: its chest too - a rail at the head's
+				// height is no cover between the bars, the review)
+				if (!SolidBetween(eyes[e], p + Vec3(0, 0, 1.0f), skipE, nE) || ((int)e < hard && !SolidBetween(eyes[e], p + Vec3(0, 0, 0.6f), skipE, nE)))
+				{
+					hardSees = (int)e < hard;
+					++seenBy;
+				}
+			}
+			bool lying = false;
+			if (hardSees)
+			{
+				for (int e = 0; e < hard && !lying; ++e)
 				{
 					IPhysicalEntity* skipE[2];
 					int nE = 0;
@@ -7847,40 +12784,105 @@ namespace
 						skipE[nE++] = skip[0];
 					if (rides[e])
 						skipE[nE++] = rides[e];
-					if (!SolidBetween(eyes[e], p + Vec3(0, 0, 1.0f), skipE, nE))
-					{
-						hardSees = (int)e < hard;
-						++seenBy;
-					}
+					if (!SolidBetween(eyes[e], p + Vec3(0, 0, 0.4f), skipE, nE))
+						lying = true;    // (seen lying down too: no use)
 				}
-				bool lying = false;
-				if (hardSees)
-				{
-					for (int e = 0; e < hard && !lying; ++e)
-					{
-						IPhysicalEntity* skipE[2];
-						int nE = 0;
-						if (nSkip)
-							skipE[nE++] = skip[0];
-						if (rides[e])
-							skipE[nE++] = rides[e];
-						if (!SolidBetween(eyes[e], p + Vec3(0, 0, 0.4f), skipE, nE))
-							lying = true;    // (seen lying down too: no use)
-					}
-					if (lying)
-						continue;
-					lying = true;
-				}
-				// (nearer to those who shot it costs; the others, soldiers that
-				// never fired among them, are not to step away from: each new
-				// ask went farther off, 4 m at a time, the user's game)
-				float closer = 0.0f;
-				for (int e = 0; e < hard; ++e)
-					closer += max(0.0f, Dist2D(from, eyes[e]) - Dist2D(p, eyes[e]));
-				// (where it fights from there: looked at below, for the best few)
-				const SCandidate c = { s_radii[r] + closer * 2.0f + seenBy * 6.0f + max(0.0f, Dist2D(p, host) - 20.0f) * 0.5f + (lying ? 4.0f : 0.0f), p, -1, lying };
-				candidates.push_back(c);
+				if (lying)
+					return;
+				lying = true;
 			}
+			// (nearer to those who shot it costs; the others, soldiers that
+			// never fired among them, are not to step away from: each new
+			// ask went farther off, 4 m at a time, the user's game)
+			float closer = 0.0f;
+			for (int e = 0; e < hard; ++e)
+				closer += max(0.0f, Dist2D(from, eyes[e]) - Dist2D(p, eyes[e]));
+			// (where it fights from there: looked at below, for the best few)
+			const SCandidate c = { radius + closer * 2.0f + seenBy * 6.0f + max(0.0f, Dist2D(p, host) - 20.0f) * 0.5f + (lying ? 4.0f : 0.0f), p, -1, lying };
+			candidates.push_back(c);
+		};
+		// the ground at a place on the map near its height (not on a roof, not
+		// down a cliff); false: none
+		auto groundAt = [&](Vec3& p) -> bool
+		{
+			ray_hit hit;
+			if (!gEnv->pPhysicalWorld->RayWorldIntersection(Vec3(p.x, p.y, from.z + 3.0f), Vec3(0, 0, -8.0f),
+				ent_static | ent_terrain, rwi_stop_at_pierceable | rwi_colltype_any, &hit, 1, skip, nSkip))
+				return false;
+			p = hit.pt;
+			return fabsf(p.z - from.z) <= 3.0f;
+		};
+		for (int r = 0; r < 9; ++r)
+			for (int k = 0; k < (r == 0 ? 1 : r == 1 ? 12 : 24); ++k)
+			{
+				const float a = k * gf_PI2 / (r == 1 ? 12.0f : 24.0f);
+				Vec3 p = from + Vec3(cosf(a), sinf(a), 0) * s_radii[r];
+				if (groundAt(p))
+					consider(p, s_radii[r]);
+			}
+		// close along a vehicle parked near, all round it (the far side from
+		// them among those places): the rings' places fell inside it or a few
+		// metres off it, it was given its middle (the review of the user's
+		// game of 2026-10-26: "if it has to hide, go behind the car"). Not a
+		// vehicle shot half to pieces (the wrecks above), one that moves, one
+		// of theirs or one somebody sits in
+		{
+			IVehicleIteratorPtr pCars = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
+			while (IVehicle* pCar = s_coverOldRules ? 0 : pCars->Next())
+			{
+				IEntity* pCarEntity = pCar->GetEntity();
+				IVehicleMovement* pMovement = pCar->GetMovement();
+				// (not one shot at much: the soldiers shoot it on, and only the
+				// host's game knows its damage; none while it fights for a downed
+				// teammate - the camp's jeep blew up by the body, the review)
+				if (tetherRadius > 0.0f || pCar->IsDestroyed() || Wear(pCar) > 0.1f || pCarEntity->IsHidden() || Dist2D(pCarEntity->GetWorldPos(), from) > 15.0f
+					|| fabsf(pCarEntity->GetWorldPos().z - from.z) > 3.0f || !pMovement || pMovement->GetMovementType() != IVehicleMovement::eVMT_Land
+					|| !StandsStill(pCar) || HasPlayer(pCar))
+					continue;
+				// (a crew after it: their vehicle; the server's AI itself, not the
+				// mirror CrewHostile reads in the companion's game)
+				bool theirs = false;
+				for (unsigned int s = 1; s <= pCar->GetSeatCount() && !theirs; ++s)
+					if (IVehicleSeat* pSeat = pCar->GetSeatById((TVehicleSeatId)s))
+						theirs = HostileTo(ActorOf(pSeat->GetPassenger()), pAgent);
+				for (size_t e = 0; e < rides.size() && !theirs; ++e)
+					theirs = rides[e] && rides[e] == pCarEntity->GetPhysics();
+				if (theirs)
+					continue;
+				AABB box;
+				pCarEntity->GetLocalBounds(box);
+				const Matrix34& tm = pCarEntity->GetWorldTM();
+				Vec3 ax = tm.GetColumn0(), ay = tm.GetColumn1();
+				const float sx = Vec3(ax.x, ax.y, 0).GetLength(), sy = Vec3(ay.x, ay.y, 0).GetLength();
+				ax.z = 0.0f;
+				ay.z = 0.0f;
+				ax.NormalizeSafe(Vec3(1, 0, 0));
+				ay.NormalizeSafe(Vec3(0, 1, 0));
+				const Vec3 mid = tm * box.GetCenter();
+				const float hx = (box.max.x - box.min.x) * 0.5f * sx, hy = (box.max.y - box.min.y) * 0.5f * sy;
+				// (0.9 m off its sides every metre or so, and its corners)
+				for (int side = 0; side < 4; ++side)
+				{
+					const Vec3 out = side == 0 ? ax : side == 1 ? -ax : side == 2 ? ay : -ay;
+					const Vec3 along = side < 2 ? ay : ax;
+					const float half = side < 2 ? hy : hx;
+					const float off = (side < 2 ? hx : hy) + 0.9f;
+					const int n = max(1, (int)(half * 2.0f / 1.2f));
+					for (int i = 0; i <= n; ++i)
+					{
+						Vec3 q = mid + out * off + along * (-half + 2.0f * half * (float)i / (float)n);
+						if (groundAt(q))
+							consider(q, Dist2D(from, q));
+					}
+				}
+				for (int c = 0; c < 4; ++c)
+				{
+					Vec3 q = mid + ax * ((c & 1) ? hx + 0.65f : -hx - 0.65f) + ay * ((c & 2) ? hy + 0.65f : -hy - 0.65f);
+					if (groundAt(q))
+						consider(q, Dist2D(from, q));
+				}
+			}
+		}
 		// (no hidden place close by: none. It was the place farthest from them
 		// 22 m off; the companion lies down where it is now and shoots back)
 		std::sort(candidates.begin(), candidates.end());
@@ -7914,12 +12916,26 @@ namespace
 			IPhysicalEntity* pSelfPhys = pAgent->GetEntity()->GetPhysics();
 			if (Dist2D(from, c) < 0.5f
 				|| (Dist2D(from, c) < 2.5f && fabsf(c.z - from.z) < 0.5f
-					&& !SolidBetween(from + Vec3(0, 0, 0.5f), c + Vec3(0, 0, 0.5f), &pSelfPhys, pSelfPhys ? 1 : 0)
-					&& !SolidBetween(from + Vec3(0, 0, 1.2f), c + Vec3(0, 0, 1.2f), &pSelfPhys, pSelfPhys ? 1 : 0)))
+					&& !SolidBetween(from + Vec3(0, 0, 0.5f), c + Vec3(0, 0, 0.5f), &pSelfPhys, pSelfPhys ? 1 : 0, eT_Walk)
+					&& !SolidBetween(from + Vec3(0, 0, 1.2f), c + Vec3(0, 0, 1.2f), &pSelfPhys, pSelfPhys ? 1 : 0, eT_Walk)))
 			{
 				path.clear();
 				path.push_back(candidates[i].pos);
 				cover = candidates[i].pos;
+				peek = candidates[i].peek;
+				prone = candidates[i].lying;
+				return true;
+			}
+			// (only a vehicle between, close: the cover itself as the way, its
+			// own squares go round the car. The AI navigation knows no
+			// vehicles: its way was a point 3-5 m back, MoveTo went there first
+			// - out into the open, shot - and back to the car's side, again and
+			// again; the user's game of 2026-10-26)
+			if (!s_coverOldRules && Dist2D(from, c) < 12.0f && pSelfPhys && !ClearWay(static_cast<CPlayer*>(pAgent), from, c) && ClearWay(static_cast<CPlayer*>(pAgent), from, c, 0.3f, false))
+			{
+				path.clear();
+				path.push_back(c);
+				cover = c;
 				peek = candidates[i].peek;
 				prone = candidates[i].lying;
 				return true;
@@ -7961,6 +12977,55 @@ namespace
 		if (!pActor->IsClient() && pTarget->GetChannelId())
 			pTarget->GetGameObject()->InvokeRMI(CActor::ClSetAmmo(), CActor::AmmoParams(pAmmo->GetName(), count), eRMI_ToClientChannel, pTarget->GetChannelId());
 		CryLogAlways("[CoopTest] %s carries %d %s now", pActor->GetEntity()->GetName(), count, pAmmo->GetName());
+	}
+
+	// coop_test_give <player> <item class>: the server gives him one (as
+	// a pickup: a LAW, C4 with its detonator)
+	void CmdTestGive(IConsoleCmdArgs* pArgs)
+	{
+		IActor* pActor = pArgs->GetArgCount() > 2 && gEnv->bServer ? ActorByName(pArgs->GetArg(1)) : 0;
+		if (!pActor || !gEnv->pEntitySystem->GetClassRegistry()->FindClass(pArgs->GetArg(2)))
+		{
+			CryLogAlways("[CoopTest] coop_test_give: no such player or item class");
+			return;
+		}
+		const EntityId id = g_pGame->GetIGameFramework()->GetIItemSystem()->GiveItem(pActor, pArgs->GetArg(2), false, false, true);
+		CryLogAlways("[CoopTest] %s given a %s: %s", pActor->GetEntity()->GetName(), pArgs->GetArg(2), id ? "ok" : "refused");
+	}
+
+	// coop_test_take <player> <item class>: the server takes his one away (the
+	// item removed: every game's inventory lets it go; a LAW never opened
+	// cannot be dropped)
+	void CmdTestTake(IConsoleCmdArgs* pArgs)
+	{
+		IActor* pActor = pArgs->GetArgCount() > 2 && gEnv->bServer ? ActorByName(pArgs->GetArg(1)) : 0;
+		IEntityClass* pClass = pActor ? gEnv->pEntitySystem->GetClassRegistry()->FindClass(pArgs->GetArg(2)) : 0;
+		const EntityId id = pClass && pActor->GetInventory() ? pActor->GetInventory()->GetItemByClass(pClass) : 0;
+		if (id)
+			gEnv->pEntitySystem->RemoveEntity(id);
+		// (and not given back by the loadout catch-up: the host has one)
+		if (pActor && pClass)
+		{
+			CoopAI::LoadoutGiven(pActor->GetEntityId(), pClass->GetName());
+			if (!stricmp(pClass->GetName(), "C4"))
+				CoopAI::LoadoutGiven(pActor->GetEntityId(), "ammo:c4explosive");
+		}
+		CryLogAlways("[CoopTest] %s's %s taken away: %s (%u)", pActor ? pActor->GetEntity()->GetName() : "?", pArgs->GetArgCount() > 2 ? pArgs->GetArg(2) : "?",
+			id ? "ok" : "he has none", (unsigned)id);
+	}
+
+	// coop_test_arms: what this game's player carries for vehicles (the LAW's
+	// rockets, C4), what is in his hands
+	void CmdTestArms(IConsoleCmdArgs*)
+	{
+		CPlayer* pMe = LocalPlayer();
+		if (!pMe)
+			return;
+		IItem* pCurrent = pMe->GetCurrentItem();
+		IItem* pLaw = ItemOf(pMe, "LAW");
+		CryLogAlways("[CoopTest] arms: LAW %d (%d rockets), C4 %d (%d charges), detonator %d; in hand %s; the LAW's id %u", pLaw ? 1 : 0, Rockets(pMe),
+			ItemOf(pMe, "C4") ? 1 : 0, Charges(pMe), ItemOf(pMe, "Detonator") ? 1 : 0, pCurrent ? pCurrent->GetEntity()->GetClass()->GetName() : "nothing",
+			pLaw ? (unsigned)pLaw->GetEntityId() : 0u);
 	}
 
 	string EngineStateOf(IVehicle* pVehicle)
@@ -8118,9 +13183,35 @@ namespace
 			CryLogAlways("[CoopTest] coop_test_key: no player here, or no action and 1/0");
 			return;
 		}
+		// (in a vehicle: v_attack1, v_attack2, v_rotateyaw, v_rotatepitch <value>
+		// go to the vehicle as its client's keys and mouse do)
+		if (IVehicle* pVehicle = !strnicmp(pArgs->GetArg(1), "v_", 2) ? pPlayer->GetLinkedVehicle() : 0)
+		{
+			const char* name = pArgs->GetArg(1) + 2;
+			const int action = !stricmp(name, "attack1") ? eVAI_Attack1 : !stricmp(name, "attack2") ? eVAI_Attack2
+				: !stricmp(name, "rotateyaw") ? eVAI_RotateYaw : !stricmp(name, "rotatepitch") ? eVAI_RotatePitch : -1;
+			const float value = (float)atof(pArgs->GetArg(2));
+			if (action >= 0)
+				pVehicle->OnAction(action, value != 0.0f ? eAAM_OnPress : eAAM_OnRelease, value, pPlayer->GetEntityId());
+			CryLogAlways("[CoopTest] %s in %s: %s %.2f%s", pPlayer->GetEntity()->GetName(), pVehicle->GetEntity()->GetName(), pArgs->GetArg(1), value, action < 0 ? " (no such vehicle action)" : "");
+			return;
+		}
 		const bool press = atoi(pArgs->GetArg(2)) != 0;
 		Press(pPlayer, ActionId(pArgs->GetArg(1)), press);
 		CryLogAlways("[CoopTest] %s %s %s", pPlayer->GetEntity()->GetName(), press ? "presses" : "lets go of", pArgs->GetArg(1));
+	}
+
+	// coop_test_view yaw [pitch]: this game's player looks that way (radians,
+	// the game's own yaw: 0 north, toward -x as it grows)
+	void CmdTestView(IConsoleCmdArgs* pArgs)
+	{
+		CPlayer* pPlayer = static_cast<CPlayer*>(g_pGame->GetIGameFramework()->GetClientActor());
+		if (!pPlayer || pArgs->GetArgCount() < 2)
+			return;
+		const float yaw = (float)atof(pArgs->GetArg(1));
+		const float pitch = pArgs->GetArgCount() > 2 ? (float)atof(pArgs->GetArg(2)) : 0.0f;
+		pPlayer->SetViewRotation(Quat::CreateRotationXYZ(Ang3(pitch, 0.0f, yaw)));
+		CryLogAlways("[CoopTest] %s looks yaw %.2f pitch %.2f", pPlayer->GetEntity()->GetName(), yaw, pitch);
 	}
 
 	// coop_test_sounds [radius]: every sound that plays on an entity near
@@ -8320,6 +13411,133 @@ namespace
 		CryLogAlways("[CoopTest] findobj: %d physical things within %.0f m of (%.0f, %.0f, %.0f), %d shown, %d with joints", n, radius, at.x, at.y, at.z, shown, withJoints);
 	}
 
+	// coop_test_cover <player> x y z <threat>[,<threat>...] [old]: the cover the
+	// host's game names for him as if he stood there, against those (the
+	// first one the hard one), and whether it lies inside a vehicle; "old":
+	// the places as before 2026-10-26 (the user's gate: the LTV's middle)
+	void CmdTestCover(IConsoleCmdArgs* pArgs)
+	{
+		IActor* pAgent = pArgs->GetArgCount() > 5 && gEnv->bServer ? ActorByName(pArgs->GetArg(1)) : 0;
+		if (!pAgent)
+		{
+			CryLogAlways("[CoopTest] coop_test_cover: no such player (server only)");
+			return;
+		}
+		const Vec3 from((float)atof(pArgs->GetArg(2)), (float)atof(pArgs->GetArg(3)), (float)atof(pArgs->GetArg(4)));
+		std::vector<IActor*> threats;
+		string names = pArgs->GetArg(5);
+		for (int start = 0; start <= (int)names.length(); )
+		{
+			int end = start;
+			while (end < (int)names.length() && names[end] != ',')
+				++end;
+			if (end > start)
+				if (IActor* pThreat = ActorByName(names.substr(start, end - start).c_str()))
+					threats.push_back(pThreat);
+			start = end + 1;
+		}
+		s_coverOldRules = pArgs->GetArgCount() > 6 && !stricmp(pArgs->GetArg(6), "old");
+		std::vector<Vec3> path, avoid;
+		Vec3 cover(ZERO);
+		int peek = 3;
+		bool prone = false;
+		const bool found = !threats.empty() && FindCover(pAgent, threats, 1, Vec3(ZERO), 0.0f, avoid, path, cover, peek, prone, &from);
+		const bool old = s_coverOldRules;
+		s_coverOldRules = false;
+		// inside a vehicle's box (its local bounds on the map)?
+		string in = "no vehicle";
+		IVehicleIteratorPtr pCars = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
+		while (IVehicle* pCar = pCars->Next())
+		{
+			AABB box;
+			pCar->GetEntity()->GetLocalBounds(box);
+			const Vec3 local = pCar->GetEntity()->GetWorldTM().GetInverted() * cover;
+			if (found && local.x >= box.min.x && local.x <= box.max.x && local.y >= box.min.y && local.y <= box.max.y && local.z >= box.min.z - 1.0f && local.z <= box.max.z)
+				in.Format("inside %s", pCar->GetEntity()->GetName());
+		}
+		CryLogAlways("[CoopTest] cover%s for %s from (%.1f %.1f %.1f) against %s: %s", old ? " (old rules)" : "", pAgent->GetEntity()->GetName(), from.x, from.y, from.z,
+			names.c_str(), found ? string().Format("at %.1f %.1f %.1f, %d points, peek %d%s; %s", cover.x, cover.y, cover.z, (int)path.size(), peek,
+				prone ? ", lying" : "", in.c_str()).c_str() : "none found");
+	}
+
+	// coop_test_ladders [x y z] [radius]: the ladders round a place as the
+	// companion finds them (IsLadderUsable's sums, the floor off each top)
+	void CmdTestLadders(IConsoleCmdArgs* pArgs)
+	{
+		Vec3 at(ZERO);
+		int arg = 1;
+		if (pArgs->GetArgCount() >= 4)
+		{
+			at.Set((float)atof(pArgs->GetArg(1)), (float)atof(pArgs->GetArg(2)), (float)atof(pArgs->GetArg(3)));
+			arg = 4;
+		}
+		else if (IActor* pMe = g_pGame->GetIGameFramework()->GetClientActor())
+			at = pMe->GetEntity()->GetWorldPos();
+		const float radius = pArgs->GetArgCount() > arg ? (float)atof(pArgs->GetArg(arg)) : 15.0f;
+		std::vector<SLadder> found;
+		LaddersNear(at, radius, radius, radius, found);
+		CryLogAlways("[CoopTest] %d ladders within %.0f m of %.1f %.1f %.1f (mat_ladder %d)", (int)found.size(), radius, at.x, at.y, at.z, LadderSurface());
+		for (size_t i = 0; i < found.size(); ++i)
+		{
+			const SLadder& l = found[i];
+			CryLogAlways("[CoopTest] ladder top %.2f %.2f %.2f bottom %.2f %.2f %.2f dir %.3f %.3f up.z %.3f floor %.2f", l.top.x, l.top.y, l.top.z,
+				l.bottom.x, l.bottom.y, l.bottom.z, l.orient.x, l.orient.y, l.up.z, l.floorZ);
+		}
+	}
+
+	// coop_test_rays x1 y1 z1 x2 y2 z2: everything a ray from the one point to
+	// the other meets (what hides one there from one here): each hit's
+	// surface, its pierceability (a bullet's is 7: it flies through more),
+	// what the eyes and the feet make of it, and what it is
+	void CmdTestRays(IConsoleCmdArgs* pArgs)
+	{
+		if (pArgs->GetArgCount() < 7)
+			return;
+		const Vec3 a((float)atof(pArgs->GetArg(1)), (float)atof(pArgs->GetArg(2)), (float)atof(pArgs->GetArg(3)));
+		const Vec3 b((float)atof(pArgs->GetArg(4)), (float)atof(pArgs->GetArg(5)), (float)atof(pArgs->GetArg(6)));
+		ray_hit hits[12];
+		for (int i = 0; i < 12; ++i)
+		{
+			hits[i].dist = -1.0f;
+			hits[i].pCollider = 0;
+		}
+		gEnv->pPhysicalWorld->RayWorldIntersection(a, b - a, ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid | ent_living,
+			rwi_pierceability0 | rwi_colltype_any, hits, 12);
+		ISurfaceTypeManager* pTypes = gEnv->p3DEngine->GetMaterialManager()->GetSurfaceTypeManager();
+		int n = 0;
+		for (int i = 0; i < 12; ++i)
+		{
+			if (hits[i].dist < 0.0f || !hits[i].pCollider)
+				continue;
+			++n;
+			ISurfaceType* pType = pTypes->GetSurfaceType(hits[i].surface_idx);
+			string what = hits[i].bTerrain ? "terrain" : "?";
+			pe_params_foreign_data fd;
+			if (!hits[i].bTerrain && hits[i].pCollider->GetParams(&fd))
+			{
+				if (fd.iForeignData == PHYS_FOREIGN_ID_STATIC && fd.pForeignData)
+				{
+					IRenderNode* pNode = (IRenderNode*)fd.pForeignData;
+					IStatObj* pObj = pNode->GetEntityStatObj(0);
+					what.Format("brush %s", pObj ? pObj->GetFilePath() : pNode->GetName());
+				}
+				else if (fd.iForeignData == PHYS_FOREIGN_ID_ENTITY && fd.pForeignData)
+					what.Format("entity %s (%s)", ((IEntity*)fd.pForeignData)->GetName(), ((IEntity*)fd.pForeignData)->GetClass()->GetName());
+			}
+			// (as FirstBlock makes it: the ground stops eyes and rounds, a body rounds)
+			int through = Through(hits[i].surface_idx);
+			if (hits[i].bTerrain)
+				through &= ~(eT_See | eT_Shoot);
+			if (hits[i].pCollider->GetType() == PE_LIVING || hits[i].pCollider->GetType() == PE_ARTICULATED)
+				through &= ~eT_Shoot;
+			CryLogAlways("[CoopTest] ray hit %.2f m at (%.2f, %.2f, %.2f): %s, pierceability %d, eyes %s, feet %s, rounds %s; %s (type %d)", hits[i].dist,
+				hits[i].pt.x, hits[i].pt.y, hits[i].pt.z, pType ? pType->GetName() : "?", pType ? pType->GetPhyscalParams().pierceability : -1,
+				(through & eT_See) ? "through" : "stopped", (through & eT_Walk) ? "through" : "stopped",
+				(through & eT_Shoot) ? "through" : "stopped", what.c_str(), (int)hits[i].pCollider->GetType());
+		}
+		CryLogAlways("[CoopTest] rays: %d hits from (%.1f, %.1f, %.1f) to (%.1f, %.1f, %.1f), %.1f m", n, a.x, a.y, a.z, b.x, b.y, b.z, a.GetDistance(b));
+	}
+
 	// coop_test_physvars [name value]: the physics' settings that decide
 	// breaking (and sets one: multiplayer, breakscale, playerscanbreak)
 	void CmdTestPhysVars(IConsoleCmdArgs* pArgs)
@@ -8368,8 +13586,8 @@ namespace
 					one.Format(" %s=%.2f", pComp->GetComponentName(), pComp->GetDamageRatio());
 					parts += one;
 				}
-		CryLogAlways("[CoopTest] vehicle %s damage %.2f (major %.2f), destroyed %d, components hit:%s", pVehicle->GetEntity()->GetName(),
-			pVehicle->GetDamageRatio(false), pVehicle->GetDamageRatio(true), (int)pVehicle->IsDestroyed(), parts.empty() ? " none" : parts.c_str());
+		CryLogAlways("[CoopTest] vehicle %s damage %.2f (major %.2f), wear %.2f (the host's %.2f), destroyed %d, components hit:%s", pVehicle->GetEntity()->GetName(),
+			pVehicle->GetDamageRatio(false), pVehicle->GetDamageRatio(true), Wear(pVehicle), DamageOf(pVehicle), (int)pVehicle->IsDestroyed(), parts.empty() ? " none" : parts.c_str());
 	}
 
 	// coop_test_levelmodels: the campaign level's own models (Levels/<level>/
@@ -8484,15 +13702,157 @@ namespace
 			(gEnv->pTimer->GetAsyncTime() - t0).GetMilliSeconds(), text.c_str());
 	}
 
+	// the server: a place to put the companion by someone or his vehicle, that
+	// far off: behind first, no wall between, something to stand on about as
+	// high (a place worked out blind was behind a tunnel's wall, over nothing;
+	// the tank's start, the user's game of 2026-10-26). False: none here
+	bool SpotBeside(IActor* pAgent, IEntity* pBy, float out, Vec3& at)
+	{
+		const Matrix34& tm = pBy->GetWorldTM();
+		const Vec3 c = tm.GetTranslation();
+		Vec3 back = -tm.GetColumn1();
+		back.z = 0.0f;
+		back.NormalizeSafe(Vec3(0, -1, 0));
+		const Vec3 side(-back.y, back.x, 0.0f);
+		const Vec3 ways[] = { back, side, -side, -back, (back + side).GetNormalized(), (back - side).GetNormalized() };
+		IPhysicalEntity* skip[2] = { pBy->GetPhysics(), pAgent->GetEntity()->GetPhysics() };
+		const int ents = ent_static | ent_terrain;
+		for (int i = 0; i < (int)(sizeof(ways) / sizeof(ways[0])); ++i)
+		{
+			const Vec3 there = c + ways[i] * out;
+			ray_hit hit;
+			// (a little beyond it, and what moves too: not into another vehicle)
+			if (gEnv->pPhysicalWorld->RayWorldIntersection(c + Vec3(0, 0, 1.2f), ways[i] * (out + 0.5f), ents | ent_rigid | ent_sleeping_rigid | ent_living, WALK_GEOM, &hit, 1, skip, 2))
+				continue;
+			// (down from as high as the way above is clear: a roof is no floor)
+			if (!gEnv->pPhysicalWorld->RayWorldIntersection(there + Vec3(0, 0, c.z - there.z + 1.2f), Vec3(0, 0, -4.2f), ents, WALK_GEOM, &hit, 1, skip, 2))
+				continue;
+			if (fabsf(hit.pt.z - c.z) > 3.0f)
+				continue;
+			// (nothing standing there, lower than the way above: into a low car's body
+			// it throws the car, or is pressed through the ground, the review)
+			const Vec3 floorAt = hit.pt;
+			if (gEnv->pPhysicalWorld->RayWorldIntersection(there + Vec3(0, 0, c.z - there.z + 1.2f), Vec3(0, 0, -4.2f), ents | ent_rigid | ent_sleeping_rigid, WALK_GEOM, &hit, 1, skip, 2)
+				&& hit.pt.z > floorAt.z + 0.3f)
+				continue;
+			at = floorAt + Vec3(0, 0, 0.3f);
+			return true;
+		}
+		return false;
+	}
+
+	// how far off a vehicle (or a body) to put someone
+	float OutOf(IEntity* pBy, bool vehicle)
+	{
+		if (!vehicle)
+			return 2.5f;
+		AABB box;
+		pBy->GetLocalBounds(box);
+		return max(max(box.max.x, -box.min.x), max(box.max.y, -box.min.y)) + 1.5f;
+	}
+
+	// the server: a story soldier of the player's own vehicle gives his seat up
+	// to the companion (it can only be in that vehicle with him so). Hidden and
+	// his AI off, as the level does with those it does not need; no state: he
+	// comes back from a save made before, and gives it up again
+	bool RetireCrew(IVehicle* pVehicle)
+	{
+		const char* crew = CrewOf(pVehicle);
+		IEntity* pCrew = crew ? gEnv->pEntitySystem->FindEntityByName(crew) : 0;
+		IActor* pActor = pCrew ? ActorOf(pCrew->GetId()) : 0;
+		if (!pActor || pCrew->IsHidden())
+			return false;
+		// (the vehicle's script tells one with AI.theVehicle set to get out, a signal
+		// his AI, off from here on, kept for when it is on again: back at the gun he
+		// got out at once)
+		SmartScriptTable pAITable;
+		if (pCrew->GetScriptTable() && pCrew->GetScriptTable()->GetValue("AI", pAITable))
+			pAITable->SetToNull("theVehicle");
+		if (IVehicle* pIn = pActor->GetLinkedVehicle())
+			if (IVehicleSeat* pSeat = pIn->GetSeatForPassenger(pCrew->GetId()))
+				pSeat->Exit(false, true);
+		pCrew->Hide(true);
+		if (IAIObject* pAI = pCrew->GetAI())
+			pAI->Event(AIEVENT_DISABLE, 0);
+		CryLogAlways("[CoopAgent] %s makes room for the companion at the gun of %s", pCrew->GetName(), pVehicle->GetEntity()->GetName());
+		return true;
+	}
+
+	// the server: nobody at the gun of the host's vehicle nor asking for it for a
+	// minute (the companion turned off, its game gone, told to hold somewhere): the
+	// story's soldier back at it. The next one to ask has him make room again (the
+	// host had no gunner for the rest of the level, and the saves after it neither;
+	// the review)
+	float s_gunAskAt = -1000.0f;
+
+	void RestoreCrew()
+	{
+		static float s_lookAt = 0.0f;
+		const float now = Now();
+		if (now < s_lookAt)
+			return;
+		s_lookAt = now + 2.0f;
+		IVehicleSystem* pVehicles = g_pGame->GetIGameFramework()->GetIVehicleSystem();
+		IVehicleIteratorPtr pIt = pVehicles->CreateVehicleIterator();
+		while (IVehicle* pVehicle = pIt->Next())
+		{
+			const char* crew = CrewOf(pVehicle);
+			IEntity* pCrew = crew ? gEnv->pEntitySystem->FindEntityByName(crew) : 0;
+			IActor* pActor = pCrew ? ActorOf(pCrew->GetId()) : 0;
+			IActor* pDriver = pVehicle->GetDriver();
+			if (!pActor || !pCrew->IsHidden() || pActor->GetHealth() <= 0 || pVehicle->IsDestroyed())
+				continue;
+			// (nobody at the wheel: nobody asks for its gun either; the minute from when
+			// a player sits down: long on foot, the soldier was shown for the moment the
+			// companion took to ask, the review)
+			if (!pDriver || !pDriver->IsPlayer())
+			{
+				s_gunAskAt = now;
+				continue;
+			}
+			for (unsigned int i = 1; i <= pVehicle->GetSeatCount(); ++i)
+			{
+				IVehicleSeat* pSeat = pVehicle->GetSeatById((TVehicleSeatId)i);
+				if (!pSeat || !pSeat->IsGunner() || pSeat->IsDriver())
+					continue;
+				if (pSeat->GetPassenger())
+				{
+					s_gunAskAt = now;
+					continue;
+				}
+				if (now - s_gunAskAt < 60.0f)
+					continue;
+				pCrew->Hide(false);
+				if (IAIObject* pAI = pCrew->GetAI())
+					pAI->Event(AIEVENT_ENABLE, 0);
+				const bool in = pSeat->Enter(pCrew->GetId(), false);
+				CryLogAlways("[CoopAgent] no companion at the gun: %s back at it in %s (%s)", pCrew->GetName(), pVehicle->GetEntity()->GetName(), in ? "seated" : "not seated");
+				break;
+			}
+		}
+	}
+
 	// the server: a companion put next to a vehicle gets in a moment later
 	struct SPendingEnter
 	{
 		EntityId agent, vehicle;
 		float at;
-		SPendingEnter(EntityId a, EntityId v, float t) : agent(a), vehicle(v), at(t) {}
+		int tries;
+		SPendingEnter(EntityId a, EntityId v, float t) : agent(a), vehicle(v), at(t), tries(0) {}
 	};
 	std::vector<SPendingEnter> s_enters;
 	IVehicleSeat* FreeSeat(IVehicle* pVehicle);
+
+	// next to a vehicle, from afar: not into its body (that threw the vehicle)
+	void PutNextToVehicle(IActor* pAgent, IVehicle* pVehicle)
+	{
+		AABB box;
+		pVehicle->GetEntity()->GetLocalBounds(box);
+		const Matrix34& tm = pVehicle->GetEntity()->GetWorldTM();
+		const Vec3 side = tm.GetColumn0().GetNormalizedSafe(Vec3(1, 0, 0)) * (max(box.max.x, -box.min.x) + 1.5f);
+		if (CGameRules* pRules = g_pGame->GetGameRules())
+			pRules->MovePlayer(static_cast<CActor*>(pAgent), tm.GetTranslation() + side + Vec3(0, 0, 0.5f), pAgent->GetEntity()->GetWorldAngles());
+	}
 
 	void UpdatePendingEnters()
 	{
@@ -8506,11 +13866,23 @@ namespace
 			IActor* pAgent = ActorOf(s_enters[i].agent);
 			IVehicle* pVehicle = g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle(s_enters[i].vehicle);
 			if (pAgent && pVehicle && pAgent->GetHealth() > 0 && !pAgent->GetLinkedVehicle() && !pVehicle->IsDestroyed())
+			{
+				// (a VTOL flies on meanwhile: next to it again, not in from afar)
+				if (CrewOf(pVehicle) && pAgent->GetEntity()->GetWorldPos().GetDistance(pVehicle->GetEntity()->GetWorldPos()) > 8.0f && s_enters[i].tries < 3)
+				{
+					CoopAgent::ShieldFall(pAgent->GetEntityId(), 2.0f);
+					PutNextToVehicle(pAgent, pVehicle);
+					++s_enters[i].tries;
+					s_enters[i].at = Now() + 0.5f;
+					++i;
+					continue;
+				}
 				if (IVehicleSeat* pSeat = FreeSeat(pVehicle))
 				{
-					pSeat->Enter(pAgent->GetEntityId(), false);
-					CryLogAlways("[CoopAgent] %s gets into %s", pAgent->GetEntity()->GetName(), pVehicle->GetEntity()->GetName());
+					const bool in = pSeat->Enter(pAgent->GetEntityId(), false);
+					CryLogAlways("[CoopAgent] %s %s %s", pAgent->GetEntity()->GetName(), in ? "gets into" : "could not get into", pVehicle->GetEntity()->GetName());
 				}
+			}
 			s_enters.erase(s_enters.begin() + i);
 		}
 	}
@@ -8567,12 +13939,20 @@ void CoopAgent::Init()
 	// joined (the host's coop_agent is 0)
 	s_pFrameLog = gEnv->pConsole->RegisterInt("coop_test_framelog", 0, 0,
 		"Crysis Coop testing: 1 = this game's frames a second in the log every 5 s, also while it loads or joins a game");
-	ICVar* own[] = { s_pCompanion, s_pAgent, s_pPort, s_pJoin, s_pFps, s_pParent, s_pName, s_pFrameLog };
+	s_pNoCover = gEnv->pConsole->RegisterInt("coop_test_nocover", 0, 0,
+		"Crysis Coop testing: 1 = the AI companion asks the host's game for no cover (where it is, or none)");
+	ICVar* own[] = { s_pCompanion, s_pAgent, s_pPort, s_pJoin, s_pFps, s_pParent, s_pName, s_pFrameLog, s_pNoCover };
 	for (int i = 0; i < (int)(sizeof(own) / sizeof(own[0])); ++i)
 		own[i]->SetFlags(own[i]->GetFlags() | VF_NOT_NET_SYNCED);
 	// the companion's game never takes the mouse (the host's value is 0)
 	if (ICVar* pFree = gEnv->pConsole->GetCVar("coop_test_free_cursor"))
 		pFree->SetFlags(pFree->GetFlags() | VF_NOT_NET_SYNCED);
+	gEnv->pConsole->AddCommand("coop_test_arms", CmdTestArms, 0,
+		"Crysis Coop testing: coop_test_arms logs the LAW's rockets and the C4 this game's player carries");
+	gEnv->pConsole->AddCommand("coop_test_take", CmdTestTake, 0,
+		"Crysis Coop testing: coop_test_take <player> <item class> removes his one (server)");
+	gEnv->pConsole->AddCommand("coop_test_give", CmdTestGive, 0,
+		"Crysis Coop testing: coop_test_give <player> <item class> gives him one, as a pickup (server)");
 	gEnv->pConsole->AddCommand("coop_test_ammo", CmdTestAmmo, 0,
 		"Crysis Coop testing: coop_test_ammo <player> <ammo class> <count> sets what he carries of it (server)");
 	gEnv->pConsole->AddCommand("coop_test_sounds", CmdTestSounds, 0, "Crysis Coop testing: coop_test_sounds [radius]: the sounds playing on entities near this game's player (looping ones marked)");
@@ -8590,15 +13970,22 @@ void CoopAgent::Init()
 	gEnv->pConsole->RegisterInt("coop_test_turret_hold", 0, VF_NOT_NET_SYNCED, "Crysis Coop testing: 1 = the companion's game keeps CryAction's world hold of a turret's yaw it guns (it spun the gun once the car turned) and no turn against the car's");
 	gEnv->pConsole->RegisterInt("coop_test_guntrace", 0, VF_NOT_NET_SYNCED, "Crysis Coop testing: 1 = the companion at a vehicle's gun logs each frame what it told the turret and how the view moved");
 	gEnv->pConsole->RegisterInt("coop_test_vehicle_force", 1, VF_NOT_NET_SYNCED, "Crysis Coop testing: 0 = the companion's game leaves the update of the vehicle it rides in to the engine (seen or near only; default 1)");
+	gEnv->pConsole->RegisterInt("coop_test_bot_stance", 0, VF_NOT_NET_SYNCED, "Crysis Coop testing: the AI companion keeps crouched (1) or lying (2) whatever it thinks (default 0: as it thinks)");
+	gEnv->pConsole->AddCommand("coop_test_view", CmdTestView, 0, "Crysis Coop testing: coop_test_view yaw [pitch]: this game's player looks that way (radians)");
 	gEnv->pConsole->AddCommand("coop_test_key", CmdTestKey, 0, "Crysis Coop testing: coop_test_key <action> <1|0>: this game's player presses (lets go of) a key's action");
 	gEnv->pConsole->AddCommand("coop_test_cam", CmdTestCam, 0, "Crysis Coop testing: coop_test_cam logs this game's camera, its view and the vehicle seat's view");
 	gEnv->pConsole->AddCommand("coop_test_vehview", CmdTestVehView, 0, "Crysis Coop testing: coop_test_vehview: the vehicle seat's next view for this game's player");
 	gEnv->pConsole->AddCommand("coop_test_grid", CmdTestGrid, 0, "Crysis Coop testing: coop_test_grid [x y z] [radius] [to x y z]: the squares the companion finds its way round on, and the way to a place");
 	gEnv->pConsole->AddCommand("coop_test_findobj", CmdTestFindObj, 0, "Crysis Coop testing: coop_test_findobj [x y z] [radius] [filter]: physical things near a place, their model, parts and breakable joints");
+	gEnv->pConsole->RegisterInt("coop_test_laddertrace", 0, VF_NOT_NET_SYNCED, "Crysis Coop testing: 1 = each frame a player is on a ladder, steps off its top and 2 s after: where this game has him, his speed, the ladder flags");
+	gEnv->pConsole->AddCommand("coop_test_ladders", CmdTestLadders, 0, "Crysis Coop testing: coop_test_ladders [x y z] [radius]: the ladders round a place as the AI companion finds them");
+	gEnv->pConsole->AddCommand("coop_test_rays", CmdTestRays, 0, "Crysis Coop testing: coop_test_rays x1 y1 z1 x2 y2 z2: every hit of a ray between the points, its surface and pierceability");
+	gEnv->pConsole->AddCommand("coop_test_cover", CmdTestCover, 0, "Crysis Coop testing: coop_test_cover <player> x y z <threat>[,<threat>] [old]: the host's cover for him as if he stood there (old: the rules before 2026-10-26)");
 	gEnv->pConsole->AddCommand("coop_test_physvars", CmdTestPhysVars, 0, "Crysis Coop testing: coop_test_physvars [multiplayer|breakscale|playerscanbreak value]: the physics settings that decide breaking");
 	gEnv->pConsole->AddCommand("coop_test_vehdamage", CmdTestVehDamage, 0, "Crysis Coop testing: coop_test_vehdamage [vehicle]: a vehicle's damage, whole and by component");
 	gEnv->pConsole->AddCommand("coop_test_levelmodels", CmdTestLevelModels, 0, "Crysis Coop testing: coop_test_levelmodels: the level's own brush models found / default balls");
 	gEnv->pConsole->RegisterInt("coop_test_shottrace", 0, 0, "Crysis Coop testing: log the players' shots from vehicle guns (where from, at what, what the line meets)");
+	gEnv->pConsole->RegisterInt("coop_test_offhand_lose", 0, VF_NOT_NET_SYNCED, "Crysis Coop testing: 1 = on a client, the next pick-up with the left hand keeps the hand out 1.5 s more and logs the main hand's item (the test has the server remove it meanwhile; once)");
 	gEnv->pConsole->AddCommand("coop_test_enter", CmdTestEnter, 0, "Crysis Coop testing: coop_test_enter <vehicle> <seat id>: the host's player gets in (server)");
 	gEnv->pConsole->AddCommand("coop_test_vehinfo", CmdTestVehInfo, 0, "Crysis Coop testing: coop_test_vehinfo [m]: how this game updates the vehicles near its player");
 	gEnv->pConsole->AddCommand("coop_test_path", CmdTestPath, 0,
@@ -8615,6 +14002,8 @@ void CoopAgent::Update(float frameTime)
 	if (!s_pAgent || !g_pGame)
 		return;
 	QueryPerformanceCounter(&s_frameStart);
+	LogChannels();
+	LogCvarChanges();
 	if (IsCompanion())
 	{
 		UpdateCompanionGame();
@@ -8667,6 +14056,22 @@ void CoopAgent::SteerInput(CPlayer* pPlayer, Ang3& deltaRotation, Vec3& deltaMov
 	}
 	else
 		deltaRotation.Set(0, 0, 0);
+	// on a ladder or stepping off its top: ProcessMovementOnLadder takes only
+	// the forward key (up) or the back key (down), whatever the view; a jump
+	// lets go of it, crouch and prone are dropped there
+	if (const SPlayerStats* pLadder = PlayerStats(pPlayer))
+		if (pLadder->isOnLadder || pLadder->isExitingLadder)
+		{
+			const float climb = pLadder->isExitingLadder ? 0.0f : (float)s_ctl.ladder;
+			deltaMovement.Set(0.0f, climb, 0.0f);
+			if (climb != 0.0f)
+				actions |= ACTION_MOVE;
+			else
+				actions &= ~ACTION_MOVE;
+			actions &= ~(ACTION_SPRINT | ACTION_JUMP | ACTION_CROUCH | ACTION_PRONE | ACTION_LEANLEFT | ACTION_LEANRIGHT);
+			s_ctl.jump = false;
+			return;
+		}
 	if (s_ctl.moveDir.GetLengthSquared() > 0.01f)
 	{
 		float yaw, pitch;
@@ -8675,6 +14080,13 @@ void CoopAgent::SteerInput(CPlayer* pPlayer, Ang3& deltaRotation, Vec3& deltaMov
 		const Vec3 right(cosf(yaw), sinf(yaw), 0);
 		deltaMovement.Set(s_ctl.moveDir.Dot(right), s_ctl.moveDir.Dot(forward), 0);
 		deltaMovement.NormalizeSafe();
+		// running in the suit's speed: straight ahead, as a player holds the keys
+		// (the least to a side and the suit's speed gives nothing: NanoSuit's
+		// sprint multiplier counts any strafe)
+		if (s_ctl.sprint && !OldMove() && s_walk.facedFrame == s_walk.frame && s_walk.snapOk && deltaMovement.y > 0.0f && fabsf(deltaMovement.x) < 0.17f)
+			if (CNanoSuit* pSuit = pPlayer->GetNanoSuit())
+				if (pSuit->GetMode() == NANOMODE_SPEED)
+					deltaMovement.Set(0, 1, 0);
 		actions |= ACTION_MOVE;
 	}
 	else
@@ -8686,6 +14098,13 @@ void CoopAgent::SteerInput(CPlayer* pPlayer, Ang3& deltaRotation, Vec3& deltaMov
 		actions |= ACTION_SPRINT;
 	else
 		actions &= ~ACTION_SPRINT;
+	// testing (coop_test_bot_stance): crouched or lying whatever it thinks
+	static ICVar* pTestStance = gEnv->pConsole->GetCVar("coop_test_bot_stance");
+	if (pTestStance && pTestStance->GetIVal())
+	{
+		s_ctl.crouch = pTestStance->GetIVal() == 1;
+		s_ctl.prone = pTestStance->GetIVal() == 2;
+	}
 	// (lying down: no cover close by under fire, or the cover hides it only so;
 	// crouched where its gun would be under water lying, it can fire so)
 	const bool wet = s_ctl.prone && !s_ctl.crouch && GunWetLying(pPlayer->GetEntity()->GetWorldPos());
@@ -8709,6 +14128,34 @@ void CoopAgent::SteerInput(CPlayer* pPlayer, Ang3& deltaRotation, Vec3& deltaMov
 	}
 	else
 		actions &= ~ACTION_JUMP;
+	// in water crouching is diving (about -1 m/s): it went down 14 m "hidden
+	// crouching" and, nothing ever taking it up again, drowned (the user's game
+	// of 2026-10-26). Never that; its head under the surface: up, as a player
+	// holds the jump. (At the surface no jump: that would be a swim jump)
+	if (pPlayer->IsSwimming() || pPlayer->ShouldSwim())
+	{
+		actions &= ~(ACTION_CROUCH | ACTION_PRONE);
+		const Vec3 eyeAt = EyePos(pPlayer);
+		const float water = gEnv->p3DEngine->GetWaterLevel(&eyeAt);
+		// (a teammate down under the water, lower than it: the one dive it has a
+		// reason for - down to him once over him; the up-press left it circling
+		// at the surface "reviving", the review. For a breath's length: drowning
+		// starts after 60 s)
+		IActor* pBelow = s_bot.downedFor ? ActorOf(s_bot.downedFor) : 0;
+		Vec3 bodyAt = pBelow ? pBelow->GetEntity()->GetWorldPos() : Vec3(ZERO);
+		if (pBelow)
+			CoopAgent::HostBodyPos(s_bot.downedFor, bodyAt);
+		const Vec3 feetAt = pPlayer->GetEntity()->GetWorldPos();
+		const SActorStats* pSwimStats = pPlayer->GetActorStats();
+		const bool toBody = pBelow && IsDown(pBelow) && bodyAt.z < feetAt.z - 1.5f && (!pSwimStats || pSwimStats->headUnderWaterTimer < 40.0f);
+		if (toBody)
+		{
+			if (Dist2D(bodyAt, feetAt) < 6.0f)
+				actions |= ACTION_CROUCH;
+		}
+		else if (water > WATER_LEVEL_UNKNOWN && eyeAt.z < water - 0.1f)
+			actions |= ACTION_JUMP;
+	}
 	// (held every frame: the player input lets go of a lean each frame)
 	actions &= ~(ACTION_LEANLEFT | ACTION_LEANRIGHT);
 	const int lean = Now() < s_bot.leanHoldUntil ? s_bot.leanHoldSide : s_ctl.lean;
@@ -8728,8 +14175,97 @@ void CoopAgent::OnChat(EntityId source, const char* text)
 		s_chat.pop_front();
 }
 
+namespace
+{
+	std::set<EntityId> s_agentPlayers;    // the server: players whose game asked as a companion's does
+	// the server: what each companion's game was told of the vehicles (their
+	// Wear in twentieths), when it is told all again (a full send each 10 s)
+	struct SDamageTold { std::map<EntityId, int> sent; float allAt; SDamageTold(): allAt(0.0f) {} };
+	std::map<EntityId, SDamageTold> s_damageTold;
+}
+
+namespace
+{
+	// the host: how near the vehicles are to blowing up (Wear) and which are
+	// destroyed, to each companion's game (OnPath op 5 and 3) - a client never
+	// learns of a vehicle's damage, of its destruction late or never. Only to
+	// a companion's game in the game (one still loading the level lost its
+	// connection to messages piling up, 2026-10-22); a change of a twentieth
+	// at once, all again each 10 s and when it asks (op 8: after its join, a
+	// load)
+	void SendVehicleDamage()
+	{
+		static float s_lookAt = 0.0f;
+		const float now = Now();
+		CGameRules* pRules = g_pGame->GetGameRules();
+		if (now < s_lookAt || !pRules || s_agentPlayers.empty())
+			return;
+		s_lookAt = now + 0.5f;
+		for (std::set<EntityId>::const_iterator agent = s_agentPlayers.begin(); agent != s_agentPlayers.end(); ++agent)
+		{
+			CActor* pAgent = static_cast<CActor*>(ActorOf(*agent));
+			const int channel = pAgent ? pAgent->GetChannelId() : 0;
+			INetChannel* pChannel = channel ? g_pGame->GetIGameFramework()->GetNetChannel(channel) : 0;
+			if (!pChannel || pChannel->IsLocal() || pChannel->GetContextViewState() < eCVS_InGame)
+			{
+				// (out of the game: told all again once in)
+				s_damageTold.erase(*agent);
+				continue;
+			}
+			if (s_damageTold.find(*agent) == s_damageTold.end())
+				CryLogAlways("[CoopAgent] %s's game is in the game: told the vehicles' wear", pAgent->GetEntity()->GetName());
+			SDamageTold& told = s_damageTold[*agent];
+			const bool all = now >= told.allAt;
+			if (all)
+				told.allAt = now + 10.0f;
+			IVehicleIteratorPtr pVehicles = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
+			while (IVehicle* pVehicle = pVehicles->Next())
+			{
+				const EntityId id = pVehicle->GetEntityId();
+				string text;
+				text.Format("%u", (unsigned)id);
+				if (pVehicle->IsDestroyed())
+				{
+					// (destroyed: op 3, again in each full send)
+					if (all)
+						pRules->CoopSendSync(16, 3, id, pVehicle->GetEntity()->GetName(), text.c_str(), 0, 0.0f, channel);
+					continue;
+				}
+				const float wear = Wear(pVehicle);
+				// (rounded up: the checks are "over a half", "over nine tenths")
+				const int twentieths = (int)ceilf(wear * 20.0f);
+				std::map<EntityId, int>::const_iterator sent = told.sent.find(id);
+				const int before = sent != told.sent.end() ? sent->second : 0;
+				if (twentieths == before && !(all && twentieths > 0))
+					continue;
+				// (said when it passes a half and nine tenths)
+				if ((before > 10) != (twentieths > 10) || (before > 18) != (twentieths > 18))
+					CryLogAlways("[CoopAgent] told %s's game: %s is worn %.2f", pAgent->GetEntity()->GetName(), pVehicle->GetEntity()->GetName(), wear);
+				told.sent[id] = twentieths;
+				text.Format("%u %.6f", (unsigned)id, wear);
+				pRules->CoopSendSync(16, 5, id, pVehicle->GetEntity()->GetName(), text.c_str(), 0, wear, channel);
+			}
+		}
+	}
+}
+
+bool CoopAgent::IsAgentPlayer(EntityId id)
+{
+	if (s_agentPlayers.count(id))
+		return true;
+	IEntity* pEntity = gEnv->pEntitySystem->GetEntity(id);
+	return pEntity && s_pName && s_pName->GetString()[0] && !strcmp(pEntity->GetName(), s_pName->GetString());
+}
+
 void CoopAgent::OnServerRequest(EntityId agent, int op, const char* name)
 {
+	s_agentPlayers.insert(agent);
+	// its game forgot the vehicles (joined, a load): told all again at once
+	if (op == 8)
+	{
+		s_damageTold.erase(agent);
+		return;
+	}
 	CGameRules* pRules = g_pGame ? g_pGame->GetGameRules() : 0;
 	IActor* pAgent = ActorOf(agent);
 	if (!pRules || !pAgent || pAgent->GetHealth() <= 0)
@@ -8836,6 +14372,44 @@ void CoopAgent::OnServerRequest(EntityId agent, int op, const char* name)
 		}
 		return;
 	}
+	// out of the world in its own game: by the host (by his vehicle: he may be
+	// driving, it cannot wait for a stop), else where it last stood
+	if (op == 9)
+	{
+		if (pMine)
+			return;
+		Vec3 at(ZERO);
+		string by;
+		IActor* pHost = g_pGame->GetIGameFramework()->GetClientActor();
+		if (pHost && pHost != pAgent)
+		{
+			IVehicle* pHostVehicle = pHost->GetLinkedVehicle();
+			IEntity* pBy = pHostVehicle ? pHostVehicle->GetEntity() : pHost->GetEntity();
+			if (SpotBeside(pAgent, pBy, OutOf(pBy, pHostVehicle != 0), at))
+				by = pBy->GetName();
+		}
+		Vec3 safe(ZERO);
+		if (at.IsZero() && name && sscanf(name, "%f %f %f", &safe.x, &safe.y, &safe.z) == 3 && !safe.IsZero())
+		{
+			at = safe;
+			by = "where it last stood";
+		}
+		if (at.IsZero())
+		{
+			CryLogAlways("[CoopAgent] %s is out of the world, no place to put it", pAgent->GetEntity()->GetName());
+			return;
+		}
+		CoopAgent::ShieldFall(agent, 3.0f);
+		if (IPhysicalEntity* pPhys = pAgent->GetEntity()->GetPhysics())
+		{
+			pe_action_set_velocity still;
+			still.v.zero();
+			pPhys->Action(&still);
+		}
+		pRules->MovePlayer(static_cast<CActor*>(pAgent), at, pAgent->GetEntity()->GetWorldAngles());
+		CryLogAlways("[CoopAgent] %s fell out of the world: put back at %.1f %.1f %.1f (%s)", pAgent->GetEntity()->GetName(), at.x, at.y, at.z, by.c_str());
+		return;
+	}
 	IVehicle* pVehicle = 0;
 	IActor* pLeader = 0;
 	if (op == 3)
@@ -8848,15 +14422,41 @@ void CoopAgent::OnServerRequest(EntityId agent, int op, const char* name)
 		pLeader = ActorByName(name);
 		pVehicle = pLeader ? pLeader->GetLinkedVehicle() : 0;
 	}
+	if (pVehicle && CrewOf(pVehicle))
+		s_gunAskAt = Now();
+	// (in the host's own vehicle with the story's gun, but not at the gun: seated
+	// before it could be told apart from a friend - to the gun)
+	if (pVehicle && pVehicle == pMine && CrewOf(pVehicle) && !pVehicle->IsDestroyed())
+	{
+		IVehicleSeat* pNow = pMine->GetSeatForPassenger(agent);
+		if (pNow && !(pNow->IsGunner() && !pNow->IsDriver()))
+		{
+			RetireCrew(pVehicle);
+			IVehicleSeat* pGun = FreeSeat(pVehicle);
+			if (pGun && pGun->IsGunner() && !pGun->IsDriver())
+			{
+				pNow->Exit(false, true);
+				s_enters.push_back(SPendingEnter(agent, pVehicle->GetEntityId(), Now() + 0.3f));
+				CryLogAlways("[CoopAgent] %s moves to the gun of %s", pAgent->GetEntity()->GetName(), pVehicle->GetEntity()->GetName());
+			}
+		}
+		return;
+	}
 	if (pVehicle && pVehicle != pMine && !pVehicle->IsDestroyed())
 	{
+		// (the host's own vehicle, a story soldier at its gun: that seat is the
+		// companion's. A VTOL always flies: no waiting for a stop, the distance
+		// in three dimensions, and no fall counted beside it)
+		const bool crewed = CrewOf(pVehicle) != 0;
+		const bool retired = crewed && RetireCrew(pVehicle);
 		if (IVehicleSeat* pSeat = FreeSeat(pVehicle))
 		{
 			if (pMine)
 				if (IVehicleSeat* pOld = pMine->GetSeatForPassenger(agent))
 					pOld->Exit(false, true);
 			const Vec3 at = pVehicle->GetEntity()->GetWorldPos();
-			if (Dist2D(pAgent->GetEntity()->GetWorldPos(), at) > 6.0f)
+			const Vec3 from = pAgent->GetEntity()->GetWorldPos();
+			if ((crewed ? from.GetDistance(at) : Dist2D(from, at)) > 6.0f)
 			{
 				// from afar (the vehicle drove off): its body was put into the
 				// vehicle's own, which threw the vehicle (the driver's camera
@@ -8864,19 +14464,39 @@ void CoopAgent::OnServerRequest(EntityId agent, int op, const char* name)
 				// and not while it drives fast
 				pe_status_dynamics dyn;
 				IPhysicalEntity* pPhys = pVehicle->GetEntity()->GetPhysics();
-				if (pPhys && pPhys->GetStatus(&dyn) && dyn.v.GetLength() > 3.0f)
+				if (!crewed && pPhys && pPhys->GetStatus(&dyn) && dyn.v.GetLength() > 3.0f)
 					return;
-				AABB box;
-				pVehicle->GetEntity()->GetLocalBounds(box);
-				const Matrix34& tm = pVehicle->GetEntity()->GetWorldTM();
-				const Vec3 side = tm.GetColumn0().GetNormalizedSafe(Vec3(1, 0, 0)) * (max(box.max.x, -box.min.x) + 1.5f);
-				pRules->MovePlayer(static_cast<CActor*>(pAgent), at + side + Vec3(0, 0, 0.5f), pAgent->GetEntity()->GetWorldAngles());
+				if (crewed)
+					CoopAgent::ShieldFall(agent, 2.0f);
+				PutNextToVehicle(pAgent, pVehicle);
 				s_enters.push_back(SPendingEnter(agent, pVehicle->GetEntityId(), Now() + 0.5f));
 				CryLogAlways("[CoopAgent] %s put next to %s, gets in a moment later", pAgent->GetEntity()->GetName(), pVehicle->GetEntity()->GetName());
 				return;
 			}
-			pSeat->Enter(agent, false);
-			CryLogAlways("[CoopAgent] %s gets into %s", pAgent->GetEntity()->GetName(), pVehicle->GetEntity()->GetName());
+			// (the soldier just got out: a moment for its game to see that)
+			if (retired)
+			{
+				s_enters.push_back(SPendingEnter(agent, pVehicle->GetEntityId(), Now() + 0.5f));
+				return;
+			}
+			const bool in = pSeat->Enter(agent, false);
+			CryLogAlways("[CoopAgent] %s %s %s", pAgent->GetEntity()->GetName(), in ? "gets into" : "could not get into", pVehicle->GetEntity()->GetName());
+		}
+		else
+		{
+			// no seat for it, far behind: next to the vehicle when it stops (it
+			// walked after a full tank from under the map; nothing else moves it
+			// while the host sits in one)
+			pe_status_dynamics dyn;
+			IPhysicalEntity* pPhys = pVehicle->GetEntity()->GetPhysics();
+			const bool slow = !pPhys || !pPhys->GetStatus(&dyn) || dyn.v.GetLength() <= 3.0f;
+			Vec3 spot;
+			if (slow && Dist2D(pAgent->GetEntity()->GetWorldPos(), pVehicle->GetEntity()->GetWorldPos()) > 30.0f
+				&& SpotBeside(pAgent, pVehicle->GetEntity(), OutOf(pVehicle->GetEntity(), true), spot))
+			{
+				pRules->MovePlayer(static_cast<CActor*>(pAgent), spot, pAgent->GetEntity()->GetWorldAngles());
+				CryLogAlways("[CoopAgent] %s put next to %s (no seat free in it)", pAgent->GetEntity()->GetName(), pVehicle->GetEntity()->GetName());
+			}
 		}
 		return;
 	}
@@ -8895,8 +14515,10 @@ void CoopAgent::OnServerRequest(EntityId agent, int op, const char* name)
 			for (size_t i = 0; i < path.size() && i < 20; ++i)
 				text += string().Format("%s%.1f %.1f %.1f", i ? ";" : "", path[i].x, path[i].y, path[i].z);
 		}
-		CryLogAlways("[CoopAgent] a way for %s: %d points over %.0f m%s%s", pAgent->GetEntity()->GetName(), (int)path.size(),
-			from.GetDistance(goal), text.empty() ? " (none found: it goes straight)" : ": ", text.c_str());
+		CryLogAlways("[CoopAgent] a way for %s: %d points over %.0f m%s%s%s", pAgent->GetEntity()->GetName(), (int)path.size(),
+			from.GetDistance(goal), s_steepLeftOut > 0 ? string().Format(" (%d links up a slope too steep left out)", s_steepLeftOut).c_str()
+			: s_steepLeftOut == -1 ? " (only up a slope too steep to walk)" : s_steepLeftOut == -2 ? " (the search without slopes cut off: with them)" : "",
+			text.empty() ? " (none found: it goes straight)" : ": ", text.c_str());
 		pRules->CoopSendSync(16, 0, 0, name, text.c_str(), 0, 0.0f, static_cast<CActor*>(pAgent)->GetChannelId());
 		return;
 	}
@@ -8918,6 +14540,22 @@ void CoopAgent::OnServerRequest(EntityId agent, int op, const char* name)
 				tetherRadius = 0.0f;
 			names = names.substr(0, atSign);
 		}
+		// (the covers it gave up: "!x,y,z;x,y,z")
+		std::vector<Vec3> avoid;
+		const size_t bang = names.find('!');
+		if (bang != string::npos)
+		{
+			for (const char* q = names.c_str() + bang + 1; q && *q; )
+			{
+				Vec3 v;
+				if (sscanf(q, "%f,%f,%f", &v.x, &v.y, &v.z) == 3)
+					avoid.push_back(v);
+				q = strchr(q, ';');
+				if (q)
+					++q;
+			}
+			names = names.substr(0, bang);
+		}
 		int hard = -1;
 		for (int start = 0; start <= (int)names.length(); )
 		{
@@ -8937,14 +14575,14 @@ void CoopAgent::OnServerRequest(EntityId agent, int op, const char* name)
 		int peek = 3;
 		bool prone = false;
 		string text, goal;
-		if (!threats.empty() && FindCover(pAgent, threats, hard < 1 ? 1 : hard, tether, tetherRadius, path, cover, peek, prone))
+		if (!threats.empty() && FindCover(pAgent, threats, hard < 1 ? 1 : hard, tether, tetherRadius, avoid, path, cover, peek, prone))
 			for (size_t i = 0; i < path.size() && i < 20; ++i)
 				text += string().Format("%s%.1f %.1f %.1f", i ? ";" : "", path[i].x, path[i].y, path[i].z);
 		goal.Format("%.1f %.1f %.1f %d %d", cover.x, cover.y, cover.z, peek, prone ? 1 : 0);
 		static const char* const s_peeks[] = { "standing up", "leaning left", "leaning right", "no shot from there" };
 		CryLogAlways("[CoopAgent] cover for %s from %s: %s", pAgent->GetEntity()->GetName(), name,
-			text.empty() ? "none found" : string().Format("%.0f m away, %d points, fights %s%s", cover.GetDistance(pAgent->GetEntity()->GetWorldPos()),
-				(int)path.size(), s_peeks[peek], prone ? ", lying down" : "").c_str());
+			text.empty() ? "none found" : string().Format("%.0f m away at %.1f %.1f %.1f, %d points, fights %s%s", cover.GetDistance(pAgent->GetEntity()->GetWorldPos()),
+				cover.x, cover.y, cover.z, (int)path.size(), s_peeks[peek], prone ? ", lying down" : "").c_str());
 		pRules->CoopSendSync(16, 1, 0, goal.c_str(), text.c_str(), 0, 0.0f, static_cast<CActor*>(pAgent)->GetChannelId());
 		return;
 	}
@@ -8977,11 +14615,28 @@ void CoopAgent::OnServerRequest(EntityId agent, int op, const char* name)
 	}
 }
 
+void CoopAgent::OnExplosion(EntityId shooterId, EntityId weaponId, const Vec3& pos)
+{
+	if (!IsCompanion())
+		return;
+	// (its own rocket's or charge's, not a vehicle's that blew up)
+	CPlayer* pMe = LocalPlayer();
+	if (!pMe || shooterId != pMe->GetEntityId() || g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle(weaponId))
+		return;
+	SOwnBlast b = { pos, Now() };
+	s_ownBlasts.push_back(b);
+	while (s_ownBlasts.size() > 32)
+		s_ownBlasts.pop_front();
+}
+
 void CoopAgent::OnHitIndicator(bool explosion)
 {
-	if (!IsCompanion() || !s_bot.enemy)
+	// (the one it aimed at a moment ago: up in its cover it shoots the one who
+	// hits it there, not always the one picked, the review)
+	const EntityId on = !explosion && !OldTactics() && s_aimedAt && Now() - s_aimedAtTime < 1.0f ? s_aimedAt : s_bot.enemy;
+	if (!IsCompanion() || !on)
 		return;
-	SMyHits& h = s_myHits[s_bot.enemy];
+	SMyHits& h = s_myHits[on];
 	if (Now() - h.last > 15.0f)
 		h.n = 0;
 	++h.n;
@@ -9007,6 +14662,11 @@ void CoopAgent::OnDamaged(EntityId shooterId, EntityId weaponId)
 	t.last = now;
 	++t.hits;
 	t.pos = pShooter->GetWorldPos();
+	{
+		IItem* pRound = weaponId ? g_pGame->GetIGameFramework()->GetIItemSystem()->GetItem(weaponId) : 0;
+		if (pRound && pRound->GetIWeapon() && pRound->GetEntity()->GetClass() != CItem::sOffHandClass)
+			t.gunAt = now;
+	}
 	s_bot.hitAt = now;
 	s_hitTimes.push_back(now);
 	while (!s_hitTimes.empty() && now - s_hitTimes.front() > 8.0f)
@@ -9029,9 +14689,41 @@ void CoopAgent::OnDamaged(EntityId shooterId, EntityId weaponId)
 			|| strstr(cls, "RocketLauncher") || !stricmp(cls, "Hurricane") || !stricmp(cls, "LAW") || !stricmp(cls, "GaussRifle"))
 			s_bot.heavyHitAt = now;
 	}
-	CryLogAlways("[CoopAgent] shot by %s (%s, %.0f m, %s, health %d, energy %.0f)", pShooter->GetName(), pWeapon ? pWeapon->GetClass()->GetName() : "-",
-		pos.GetDistance(t.pos), s_bot.retreating ? "falling back" : inCover ? (s_bot.peekUp ? "peeking" : "hidden") : s_bot.reviveSince >= 0.0f ? "reviving" : "open",
-		pMe->GetHealth(), pMe->GetNanoSuit() ? pMe->GetNanoSuit()->GetSuitEnergy() : 0.0f);
+	// (down in its cover a while, hit by one its rays say does not see it
+	// there: what hides it stops nothing of his - whatever the rays make of
+	// it, Survive leaves it at the second such hit)
+	if (inCover && s_bot.coverReachedAt >= 0.0f && now - s_bot.coverReachedAt > 0.7f && now - s_bot.heavyHitAt > 1.0f)
+		if (IActor* pBy = ActorOf(shooterId))
+		{
+			std::vector<IActor*> him(1, pBy);
+			// (not the host's grenade, not a teammate's stray round; a round of
+			// a gun, not a grenade's blast round the cover)
+			IItem* pGun = weaponId ? g_pGame->GetIGameFramework()->GetIItemSystem()->GetItem(weaponId) : 0;
+			if (pBy->GetHealth() > 0 && Hostile(pBy) && pGun && pGun->GetIWeapon() && pGun->GetEntity()->GetClass() != CItem::sOffHandClass
+				&& HiddenFrom(pMe, pos, EyePos(pMe).z - pos.z, him))
+			{
+				s_shotThrough = now - s_shotThroughAt < 4.0f ? s_shotThrough + 1 : 1;
+				s_shotThroughAt = now;
+			}
+		}
+	// (what its game makes of him: no AI state here, by his name only, hidden here)
+	string here;
+	if (IActor* pBy = ActorOf(shooterId))
+		if (!pBy->IsPlayer())
+		{
+			const int how = CoopAI::MirroredAIHow(shooterId);
+			if (pShooter->IsHidden())
+				here = " - hidden here";
+			else if (how == 2)
+				here = Hostile(pBy) ? " - no AI state for him here, an enemy by his shots" : " - no AI state for him here";
+			else if (how == 1)
+				here = " - his AI state by his name";
+			if (!Hostile(pBy))
+				here += here.empty() ? " - no enemy here" : ", no enemy here";
+		}
+	CryLogAlways("[CoopAgent] shot by %s (%s, %.0f m, %s, health %d, energy %.0f)%s", pShooter->GetName(), pWeapon ? pWeapon->GetClass()->GetName() : "-",
+		pos.GetDistance(t.pos), s_bot.retreating ? (inCover ? "falling back, in its cover" : "falling back") : inCover ? (s_bot.peekUp ? "peeking" : "hidden") : s_bot.reviveSince >= 0.0f ? "reviving" : "open",
+		pMe->GetHealth(), pMe->GetNanoSuit() ? pMe->GetNanoSuit()->GetSuitEnergy() : 0.0f, here.c_str());
 	// (forget those long gone quiet)
 	for (std::map<EntityId, SThreat>::iterator it = s_threats.begin(); it != s_threats.end(); )
 		if (now - it->second.last > 30.0f)
@@ -9044,6 +14736,57 @@ void CoopAgent::OnPath(int op, const char* goal, const char* text)
 {
 	if (!IsCompanion())
 		return;
+	if (op == 4)
+	{
+		// the host's game loaded a checkpoint with it in the game: vehicles
+		// destroyed since stand again, a job and a charge of then are gone
+		s_blownUp.clear();
+		s_rocketsIn.clear();
+		s_objVehicle.clear();
+		s_heavyNoLine.clear();
+		s_playerVehicles.clear();
+		s_heavy.plantedOn = 0;
+		s_heavy.phase = 0;
+		s_heavy.told = false;
+		s_heavy.nextAt = Now() + 3.0f;
+		s_badCovers.clear();
+		s_hostDamage.clear();
+		AskVehicleDamage();
+		CryLogAlways("[CoopAgent] the host loaded a checkpoint: what it knew of the vehicles is forgotten");
+		return;
+	}
+	if (op == 5)
+	{
+		// the host's game: how near a vehicle is to blowing up (Wear; said when
+		// it passes a half and nine tenths: its checks)
+		unsigned int hostId = 0;
+		float damage = 0.0f;
+		const EntityId id = text && sscanf(text, "%u %f", &hostId, &damage) == 2 ? MirrorId((EntityId)hostId, goal) : 0;
+		if (id)
+		{
+			std::map<EntityId, float>::const_iterator known = s_hostDamage.find(id);
+			const float before = known != s_hostDamage.end() ? known->second : 0.0f;
+			s_hostDamage[id] = damage;
+			if ((before > 0.5f) != (damage > 0.5f) || (before > 0.9f) != (damage > 0.9f))
+			{
+				IVehicle* pVehicle = g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle(id);
+				CryLogAlways("[CoopAgent] %s is damaged %.2f (the host's game; its own game has %.2f)", NameOf(id), damage,
+					pVehicle ? Wear(pVehicle) : -1.0f);
+			}
+		}
+		return;
+	}
+	if (op == 3)
+	{
+		// the host's game: that vehicle is destroyed
+		const EntityId id = text ? MirrorId((EntityId)strtoul(text, 0, 10), goal) : 0;
+		if (id && s_blownUp.find(id) == s_blownUp.end())
+		{
+			s_blownUp[id] = Now();
+			CryLogAlways("[CoopAgent] %s is destroyed (the host's game)", goal && *goal ? goal : NameOf(id));
+		}
+		return;
+	}
 	if (op == 2)
 	{
 		// where a downed teammate lies in the host's game
@@ -9056,6 +14799,12 @@ void CoopAgent::OnPath(int op, const char* goal, const char* text)
 		return;
 	}
 	std::vector<Vec3>& path = s_bot.path;
+	// (along the leader's trail to there: the host's way led nowhere)
+	{
+		Vec3 trailFor(ZERO);
+		if (op == 0 && goal && sscanf(goal, "%f %f %f", &trailFor.x, &trailFor.y, &trailFor.z) == 3 && OnTrail(trailFor))
+			return;
+	}
 	path.clear();
 	for (const char* p = text; p && *p; )
 	{
@@ -9071,6 +14820,14 @@ void CoopAgent::OnPath(int op, const char* goal, const char* text)
 		s_bot.pathGoal = g;
 	s_bot.pathAt = Now();
 	s_bot.waitWayUntil = 0.0f;
+	// (where the host's way ends: one that walks up to the leader is a walk,
+	// UpStep - the follow uses the way's points up as it goes)
+	if (op == 0 && path.size() >= 2)
+	{
+		s_up.wayGoal = g;
+		s_up.wayEnd = path[path.size() - 2];
+		s_up.wayAt = Now();
+	}
 	// (no way there in the host's navigation either: its own squares' best)
 	if (op == 0 && path.empty())
 	{
@@ -9082,6 +14839,35 @@ void CoopAgent::OnPath(int op, const char* goal, const char* text)
 		// cover: where it falls back to (none found: away, as it can), and
 		// how it fights from there
 		s_bot.haveCover = !path.empty();
+		// (no room for its body there in its own game - inside a car, a
+		// wall: not taken, another one)
+		if (s_bot.haveCover)
+			if (CPlayer* pMe = LocalPlayer())
+			{
+				std::vector<IPhysicalEntity*> skip;
+				if (IPhysicalEntity* pSelf = pMe->GetEntity()->GetPhysics())
+					skip.push_back(pSelf);
+				IPhysicalEntity** list = 0;
+				const int count = gEnv->pPhysicalWorld->GetEntitiesInBox(g - Vec3(2.0f, 2.0f, 2.0f), g + Vec3(2.0f, 2.0f, 3.0f), list, ent_rigid | ent_sleeping_rigid);
+				for (int i = 0; i < count; ++i)
+					if (!Heavy(list[i]) || list[i]->GetType() == PE_ARTICULATED)
+						skip.push_back(list[i]);
+				for (int b = 0; b < 2 && s_bot.haveCover; ++b)
+				{
+					primitives::sphere ball;
+					ball.center = g + Vec3(0, 0, b ? 1.15f : 0.65f);
+					// (smaller than the host's: the goal comes rounded to 0.1 m)
+					ball.r = 0.18f;
+					if (gEnv->pPhysicalWorld->PrimitiveWorldIntersection(ball.type, &ball, Vec3(ZERO), ent_static | ent_rigid | ent_sleeping_rigid, 0, 0,
+						WALK_GEOM, 0, 0, 0, skip.empty() ? 0 : &skip[0], (int)skip.size()) > 0.0f)
+					{
+						CryLogAlways("[CoopAgent] the cover offered at %.1f %.1f %.1f has no room for it in its own game: not taken", g.x, g.y, g.z);
+						BadCover(g);
+						s_bot.haveCover = false;
+						s_bot.coverAskAt = Now() + 1.0f;
+					}
+				}
+			}
 		if (s_bot.haveCover)
 		{
 			int peek = 3, prone = 0;
@@ -9095,6 +14881,7 @@ void CoopAgent::OnPath(int op, const char* goal, const char* text)
 			s_bot.coverBestAt = Now();
 			s_bot.cover = g;
 			s_bot.coverAt = Now();
+			s_shotThrough = 0;
 			s_bot.peekUp = false;
 			s_bot.peekSince = Now();
 			s_bot.peekSide = s_bot.coverPeek == 2 ? 1 : -1;
@@ -9142,12 +14929,24 @@ bool CoopAgent::HostBodyPos(EntityId downed, Vec3& pos)
 
 float CoopAgent::CompanionSeconds()
 {
-	// since it could join: its start, or the host's game being ready
-	// or its last moment in the game (it drops and comes back after a
-	// checkpoint load)
+	// since it could join: its start, or the host's game being ready after a
+	// load or a level change, or its last moment in the game (it drops and
+	// comes back after a checkpoint load), or a channel's last step on its way
+	// in (a slow join goes on: told "cannot join" at 150 s, a player turned it
+	// off just before it got in; 2026-11-01). (Not each time the host's game is
+	// ready again: in the user's game of 2026-11-01 checkpoints and deaths came
+	// within 150 s all along, and he was told nothing in 10 minutes. The time
+	// it is not ready is left out instead, see SetHostReady)
 	if (!s_proc.hProcess)
 		return 0.0f;
-	return Now() - std::max(std::max(s_readySince, s_startedAt), s_lastInGame);
+	return Now() - std::max(std::max(std::max(s_joinableSince, s_startedAt), s_lastInGame), s_lastJoinStep);
+}
+
+void CoopAgent::OnHostWorldChanged()
+{
+	s_worldChanged = true;
+	s_starts = s_proc.hProcess ? 1 : 0;
+	s_failureTold = 0;
 }
 
 int CoopAgent::CompanionTries()
@@ -9155,19 +14954,28 @@ int CoopAgent::CompanionTries()
 	return s_starts;
 }
 
+void CoopAgent::OnDisconnected(int cause)
+{
+	if (s_joining && (cause == eDC_ContextCorruption || cause == eDC_ProtocolError))
+		s_streamBroke = IsCompanion();
+}
+
 int CoopAgent::CompanionState()
 {
 	if (!s_proc.hProcess)
 		return s_starts >= 5 ? 3           // 3: its game would not start (tries used up)
 			: s_starts > 0 ? 5 : 0;        // 5: its game closed, started again soon
-	if (s_readySince < 0.0f)
-		return 4;                          // 4: it waits for the host's game to be ready
 	IActorIteratorPtr it = g_pGame->GetIGameFramework()->GetIActorSystem()->CreateActorIterator();
 	while (IActor* pActor = it->Next())
 		if (pActor->IsPlayer() && !stricmp(pActor->GetEntity()->GetName(), s_pName->GetString()))
 		{
 			s_lastInGame = Now();
+			// (in for minutes: the 5 starts are for a game that cannot stay, not for a long campaign's few)
+			if (Now() - s_startedAt > 300.0f)
+				s_starts = 1;
 			return 2;
 		}
+	if (s_readySince < 0.0f)
+		return 4;                          // 4: it waits for the host's game to be ready
 	return 1;
 }

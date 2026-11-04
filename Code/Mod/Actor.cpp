@@ -2114,6 +2114,10 @@ static bool CoopFollowSleepingPhysics(IEntity* pEntity, IPhysicalEntity* pPE, co
 	pe_status_awake sa;
 	if (!pPE)
 		return false;
+	// (a copy in a vehicle seat is where its seat puts it: a seated host's copy
+	// was put 670 m up after a checkpoint load, 2026-11-02)
+	if (pEntity->GetParent() && !getenv("COOP_TEST_OLD_REVIVE"))
+		return true;
 	if (pPE->GetStatus(&sa))
 		return true;
 	const Vec3 p = CoopPhysPos(pPE);
@@ -3413,6 +3417,23 @@ void CActor::NetReviveAt(const Vec3 &pos, const Quat &rot, int teamId)
 		if (IVehicleSeat *pSeat=pVehicle->GetSeatForPassenger(GetEntityId()))
 			pSeat->Exit(false);
 	}
+	// Crysis Coop: linked to a vehicle no seat of which holds him: let go of it
+	// (Revive drops the link but not the attachment: he would ride with it)
+	if (GetLinkedVehicle() && !GetLinkedVehicle()->GetSeatForPassenger(GetEntityId()) && gEnv->bMultiplayer && !gEnv->bServer && !getenv("COOP_TEST_OLD_REVIVE"))
+		LinkToVehicle(0);
+	// Crysis Coop: a seat that holds him with no link to its vehicle (see
+	// NetReviveInVehicle) lets him go too: it would hold him for good
+	else if (!GetLinkedVehicle() && gEnv->bMultiplayer && !gEnv->bServer && !getenv("COOP_TEST_OLD_REVIVE"))
+	{
+		IVehicleIteratorPtr pVehicles = m_pGameFramework->GetIVehicleSystem()->CreateVehicleIterator();
+		while (IVehicle *pHolder = pVehicles->Next())
+			if (IVehicleSeat *pSeat = pHolder->GetSeatForPassenger(GetEntityId()))
+			{
+				CryLogAlways("[CoopVeh] %s: seat %s of %s held him with no link to it: let go", GetEntity()->GetName(), pSeat->GetSeatName(), pHolder->GetEntity()->GetName());
+				pSeat->Exit(false, true);
+				break;
+			}
+	}
 
 	// stop using any mounted weapons before reviving
 	CItem *pItem=static_cast<CItem *>(GetCurrentItem());
@@ -3478,6 +3499,21 @@ void CActor::NetReviveInVehicle(EntityId vehicleId, int seatId, int teamId)
 
 	m_teamId=teamId;
 	g_pGame->GetGameRules()->OnReviveInVehicle(this, vehicleId, seatId, m_teamId);
+
+	// Crysis Coop: a seat holding him on a client lets him go before the revive
+	// (Revive drops his link to the vehicle, and such a seat refuses his Enter:
+	// he was out of it in this game for good while the seat kept him - the AI
+	// companion never got into the host's tank again after a checkpoint load,
+	// 2026-11-02; also another seat of a vehicle he sat in before the load,
+	// whose later update would take him out of this one).
+	// COOP_TEST_OLD_REVIVE=1 in the environment: as before
+	if (gEnv->bMultiplayer && !gEnv->bServer && !getenv("COOP_TEST_OLD_REVIVE"))
+	{
+		IVehicleIteratorPtr pVehicles = m_pGameFramework->GetIVehicleSystem()->CreateVehicleIterator();
+		while (IVehicle *pHolder = pVehicles->Next())
+			if (IVehicleSeat *pSeat = pHolder->GetSeatForPassenger(GetEntityId()))
+				pSeat->Exit(false, true);
+	}
 
 	Revive();
 

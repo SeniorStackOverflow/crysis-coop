@@ -40,7 +40,7 @@ protected:
 	virtual int GetMainObjective(IFunctionHandler* pH);
 	virtual int SetObjectiveEntity(IFunctionHandler *pH,const char* pObjectiveID, ScriptHandle entityID);
 	virtual int SetUsability(IFunctionHandler *pH, int objId, const char* pMessage);
-	virtual int CoopIsVehicleCrewHostile(IFunctionHandler *pH, ScriptHandle vehicleId);
+	virtual int CoopIsVehicleCrewHostile(IFunctionHandler *pH, ScriptHandle vehicleId, ScriptHandle userId);
 	virtual int CoopIsAirborne(IFunctionHandler *pH, ScriptHandle playerId);
 	virtual int CoopIsPlayingCutscene(IFunctionHandler *pH);
 	virtual int CoopLoadCheckpoint(IFunctionHandler *pH);

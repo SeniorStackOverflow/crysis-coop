@@ -13,6 +13,8 @@
 #include "CoopSave.h"
 #include "Actor.h"
 #include "GameRules.h"
+#include "IEntityProxy.h"
+#include <set>
 
 // the player a graph staged or linked and still holds (FlowPlayerStagingNode.cpp)
 EntityId CoopGraphHeldPlayer(IFlowGraph* pGraph);
@@ -68,9 +70,11 @@ public:
 				{
 					m_edgesChecked = true;
 					UnlinkVectorInputs(pActInfo);
+					UnlinkDialogActors(pActInfo);
 				}
 				if (coop)
 				{
+					SetDialogActors(pActInfo);
 					// re-evaluated twice a second: the closest player may change
 					m_timer -= gEnv->pTimer->GetFrameTime();
 					if (m_output && m_timer > 0.0f)
@@ -187,6 +191,62 @@ private:
 		}
 	}
 
+	// The dialogs' speaker is the host. The level's radio talk takes "the
+	// player" as its actor; the closest player to the graph's entity - the
+	// dialogs' triggers at the level's start, Tank: 450-1200 m behind the
+	// fights - was often the companion trailing behind. A line then played at
+	// him, far away and not head-relative (only the local player's lines are),
+	// so the host did not hear it, and CryAction ends a dialog at once when an
+	// actor's health is 0: every time the companion went down (the user's game
+	// of 2026-11-02, "dialogs cut off, some never played"). The host hears the
+	// story; the friends get each of its lines anyway (CoopSendVoice).
+	// (testing: COOP_TEST_OLD_DIALOG=1 in the environment: the closest player)
+	void UnlinkDialogActors(SActivationInfo* pActInfo)
+	{
+		if (getenv("COOP_TEST_OLD_DIALOG"))
+			return;
+		IFlowGraph* pGraph = pActInfo->pGraph;
+		IFlowEdgeIteratorPtr pIt = pGraph->CreateEdgeIterator();
+		IFlowEdgeIterator::Edge edge;
+		while (pIt->Next(edge))
+		{
+			const char* type = edge.fromNodeId == pActInfo->myID && edge.fromPortId == 0 ? pGraph->GetNodeTypeName(edge.toNodeId) : 0;
+			if (type && !stricmp(type, "Dialog:PlayDialog"))
+				m_dialogPorts.push_back(SFlowAddress(edge.toNodeId, edge.toPortId, false));
+		}
+		for (size_t i = 0; i < m_dialogPorts.size(); ++i)
+			pGraph->UnlinkNodes(SFlowAddress(pActInfo->myID, 0, true), m_dialogPorts[i]);
+		if (!m_dialogPorts.empty())
+		{
+			IEntity* pGraphEntity = gEnv->pEntitySystem->GetEntity(pGraph->GetGraphEntity(0));
+			CryLogAlways("[CoopFlow] %s: %d dialog actor(s) are the host", pGraphEntity ? pGraphEntity->GetName() : "<no entity>", (int)m_dialogPorts.size());
+		}
+	}
+
+	// (each update: a load puts the saved ids back. The host down: a living
+	// player, or each dialog starting meanwhile would end at once - and the next
+	// one waiting after it)
+	void SetDialogActors(SActivationInfo* pActInfo)
+	{
+		if (m_dialogPorts.empty())
+			return;
+		IActor* pHost = g_pGame->GetIGameFramework()->GetClientActor();
+		EntityId speaker = pHost && pHost->GetHealth() > 0 ? pHost->GetEntityId() : 0;
+		if (!speaker)
+		{
+			// (the closest living player, chosen twice a second)
+			IActor* pOutput = m_output ? g_pGame->GetIGameFramework()->GetIActorSystem()->GetActor(m_output) : 0;
+			speaker = pOutput && pOutput->GetHealth() > 0 ? m_output : CoopPlayer(pActInfo);
+		}
+		for (size_t i = 0; speaker && i < m_dialogPorts.size(); ++i)
+		{
+			const TFlowInputData* pData = pActInfo->pGraph->GetInputValue(m_dialogPorts[i].node, m_dialogPorts[i].port);
+			EntityId now = 0;
+			if (!pData || !pData->GetValueWithConversion(now) || now != speaker)
+				pActInfo->pGraph->SetInputValue(m_dialogPorts[i].node, m_dialogPorts[i].port, TFlowInputData(speaker));
+		}
+	}
+
 public:
 	EntityId GetOutput() const { return m_output; }
 
@@ -194,6 +254,7 @@ private:
 	EntityId m_output;
 	float m_timer;
 	bool m_edgesChecked;
+	std::vector<SFlowAddress> m_dialogPorts;     // Dialog:PlayDialog actors fed the host
 };
 
 REGISTER_FLOW_NODE("Game:LocalPlayer", CFlowNode_CoopLocalPlayer);
@@ -357,10 +418,48 @@ private:
 
 REGISTER_FLOW_NODE("Mission:EndLevelNew", CFlowNode_CoopEndLevel);
 
+namespace
+{
+	// testing: env COOP_TEST_OLD_SAVEDONE=1 = no SaveDone from a coop
+	// checkpoint and none sent on after a load (as before 2026-11-04)
+	bool OldSaveDone()
+	{
+		static const bool s_old = getenv("COOP_TEST_OLD_SAVEDONE") != 0;
+		return s_old;
+	}
+
+	int FindOutputPort(const SFlowNodeConfig& config, const char* name)
+	{
+		for (int i = 0; config.pOutputPorts && config.pOutputPorts[i].name; ++i)
+			if (!stricmp(config.pOutputPorts[i].name, name))
+				return i;
+		return -1;
+	}
+
+	int FindInputPortOf(const SFlowNodeConfig& config, const char* name)
+	{
+		for (int i = 0; config.pInputPorts && config.pInputPorts[i].name; ++i)
+			if (!stricmp(config.pInputPorts[i].name, name))
+				return i;
+		return -1;
+	}
+}
+
 // System:SaveGame (the campaign's checkpoints) replaces CryAction's node the
 // same way. In coop CryAction's node does nothing (autosave is off: a single
 // player save cannot be made or loaded from a network game as it is); on the
 // coop server the checkpoint goes to CoopSave, which saves the progress.
+//
+// Its SaveDone goes on at once, as CryAction's node does it (CryAction.dll
+// 0x30600CA3: after its SaveGame call, also when autosave is off, true). Some
+// levels go on from there: Mine's office objective is completed by Mine_04's
+// SaveDone (and Strickland speaks, the hostages' place comes), Mine_03/05/06/
+// 10/11 start dialogs, Mine_14 the next objective, Fleet_07 the hangar's lift,
+// Fleet_11/12 the hunter fight's tokens and objective. Without it they never
+// came in coop (the user's Mine game, 2026-11-04). In single player the save is
+// written at the frame's end, so what SaveDone started is in it (a delay still
+// running); the coop save comes a moment later (CoopSave::Update), with the
+// same result: what SaveDone started is in it, running or done.
 class CFlowNode_CoopSaveGame : public CFlowBaseNode
 {
 public:
@@ -426,6 +525,17 @@ public:
 		if (name >= 0)
 			pActInfo->pInputPorts[name].GetValueWithConversion(checkpoint);
 		CoopSave::RequestCheckpoint(checkpoint.c_str());
+		if (OldSaveDone())
+			return;
+		SFlowNodeConfig config;
+		GetConfiguration(config);
+		const int done = FindOutputPort(config, "SaveDone");
+		if (done < 0)
+			return;
+		const bool leadsOn = pActInfo->pGraph->IsOutputConnected(SFlowAddress(pActInfo->myID, (TFlowPortId)done, true));
+		ActivateOutput(pActInfo, done, true);
+		if (leadsOn)
+			CryLogAlways("[CoopFlow] checkpoint %s: SaveDone (the level goes on from it)", checkpoint.c_str());
 	}
 
 	virtual void GetMemoryStatistics(ICrySizer* s)
@@ -438,3 +548,52 @@ private:
 };
 
 REGISTER_FLOW_NODE("System:SaveGame", CFlowNode_CoopSaveGame);
+
+// A checkpoint saved before its node sent SaveDone (the mod before
+// 2026-11-04): what SaveDone starts is not in the save, and a load of it
+// never brought it (the Mine office objective stayed open). After such a
+// load: SaveDone of the checkpoint's own node(s), as if just reached. Only
+// nodes whose SaveDone leads somewhere; returns how many.
+int CoopFlowResendSaveDone(const char* checkpoint)
+{
+	if (OldSaveDone() || !checkpoint || !checkpoint[0] || !gEnv->bServer)
+		return 0;
+	IFlowSystem* pFlow = g_pGame->GetIGameFramework()->GetIFlowSystem();
+	const TFlowNodeTypeId type = pFlow ? pFlow->GetTypeId("System:SaveGame") : InvalidFlowNodeTypeId;
+	if (type == InvalidFlowNodeTypeId)
+		return 0;
+	int sent = 0;
+	std::set<IFlowGraph*> seen;
+	IEntityItPtr pIt = gEnv->pEntitySystem->GetEntityIterator();
+	pIt->MoveFirst();
+	while (IEntity* pEntity = pIt->Next())
+	{
+		IEntityFlowGraphProxy* pProxy = static_cast<IEntityFlowGraphProxy*>(pEntity->GetProxy(ENTITY_PROXY_FLOWGRAPH));
+		IFlowGraph* pGraph = pProxy ? pProxy->GetFlowGraph() : 0;
+		if (!pGraph || !seen.insert(pGraph).second)
+			continue;
+		IFlowNodeIteratorPtr pNodes = pGraph->CreateNodeIterator();
+		if (!pNodes)
+			continue;
+		TFlowNodeId id = InvalidFlowNodeId;
+		while (pNodes->Next(id))
+		{
+			if (pGraph->GetNodeTypeId(id) != type)
+				continue;
+			SFlowNodeConfig config;
+			pGraph->GetNodeConfiguration(id, config);
+			const int namePort = FindInputPortOf(config, "Name"), done = FindOutputPort(config, "SaveDone");
+			const TFlowInputData* pName = namePort >= 0 ? pGraph->GetInputValue(id, (TFlowPortId)namePort) : 0;
+			string name;
+			if (!pName || done < 0 || !pName->GetValueWithConversion(name) || stricmp(name.c_str(), checkpoint))
+				continue;
+			const SFlowAddress out(id, (TFlowPortId)done, true);
+			if (!pGraph->IsOutputConnected(out))
+				continue;
+			pGraph->ActivatePort(out, true);
+			++sent;
+			CryLogAlways("[CoopFlow] checkpoint %s: SaveDone sent on in %s's graph (node %u)", checkpoint, pEntity->GetName(), (unsigned)id);
+		}
+	}
+	return sent;
+}

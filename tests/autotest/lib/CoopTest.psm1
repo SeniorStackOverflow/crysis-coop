@@ -113,6 +113,11 @@ function Install-TestMod([string]$Dll) {
     # the scripts and configs
     $null = robocopy (Join-Path $script:Repo "Mod") $script:TestModDir /E /NFL /NDL /NJH /NJS /NP
     if ($LASTEXITCODE -ge 8) { throw "INFRA: robocopy of Mod failed ($LASTEXITCODE)" }
+    # an A/B against an old build whose scripts matter too: a folder laid out as Mod\ goes over them
+    if ($env:COOP_TEST_MOD_OVER) {
+        $null = robocopy $env:COOP_TEST_MOD_OVER $script:TestModDir /E /NFL /NDL /NJH /NJS /NP
+        if ($LASTEXITCODE -ge 8) { throw "INFRA: robocopy of $env:COOP_TEST_MOD_OVER failed ($LASTEXITCODE)" }
+    }
     $global:LASTEXITCODE = 0
     # the levels
     $src = Join-Path $script:UserModDir "Game\Levels"
@@ -395,7 +400,9 @@ function Start-Boot([hashtable]$Session, [string]$RunDir, [string]$Name) {
         Assert-SafeWrite $prof
         Copy-Item -LiteralPath $seed $prof -Recurse -Force
     }
-    $a = @("-mod", $script:TestMod, "-dx9", "-devmode", "-userpath", "`"$prof`"", "-logfile", "at_host.log",
+    # (-devmode is the tests' own: a player's game has none. NoDevMode: as a player's game; a test cannot
+    # use what needs it, cheat cvars and Lua in the console)
+    $a = @("-mod", $script:TestMod, "-dx9") + $(if ($Session.NoDevMode) { @() } else { @("-devmode") }) + @("-userpath", "`"$prof`"", "-logfile", "at_host.log",
         "+coop_test_free_cursor", "1", "+coop_test_cmdfile", "at_host_cmd.txt", "+r_Fullscreen", "0",
         "+cl_voice_recording", "0", "+net_enable_voice_chat", $(if ($Session.VoiceChat) { "1" } else { "0" }), "+coop_relay", "ws://127.0.0.1:9/", "+coop_cloud", "0")
     $fix = [string]$Session.Fixture
@@ -648,6 +655,34 @@ function Start-Watch([string[]]$FoeNames = @(), $Goal = $null) {
     Send-Game host '#function AtWTick() if not AtW.on then return end AtW.t=AtW.t+0.5; local c=System.GetEntityByName(AtW.name); if c and c.actor then System.LogAlways(AtWLine(c)) end Script.SetTimer(500,AtWTick) end; AtWTick()'
 }
 function Stop-Watch { Send-Game host '#AtW.on=false; System.LogAlways("[CHK] watch off")' }
+# every change in what the host's game sees of the other player: spect (a spectator,
+# nothing to see), hidden, foot, in:<vehicle>, a line also when it moved over 3 m
+function Start-SeeWatch {
+    $m = New-Mark
+    Send-Game host '#function AtSOther() for _,e in ipairs(System.GetEntitiesByClass("Player") or {}) do if e.id~=g_localActorId then return e end end end'
+    Send-Game host '#function AtSState(c) if not c then return "none" end if c.actor and c.actor:GetSpectatorMode()>0 then return "spect" end if c.actor and c.actor:GetLinkedVehicleId() then local v=System.GetEntity(c.actor:GetLinkedVehicleId()); return "in:"..(v and v:GetName() or "?") end if c:IsHidden() then return "hidden" end return "foot" end'
+    Send-Game host '#AtS={on=true,t=0}; function AtSTick() if not AtS.on then return end AtS.t=AtS.t+0.1; local c=AtSOther(); local s=AtSState(c); local p=c and c:GetWorldPos() or {x=0,y=0,z=9999}; local q=AtS.p; local far=q and ((p.x-q.x)*(p.x-q.x)+(p.y-q.y)*(p.y-q.y)+(p.z-q.z)*(p.z-q.z)>9); if s~=AtS.s or far then System.LogAlways(string.format("[CHK] sees t=%.1f %s at %.1f %.1f %.1f",AtS.t,s,p.x,p.y,p.z)); AtS.s=s; AtS.p={x=p.x,y=p.y,z=p.z} end; Script.SetTimer(100,AtSTick) end; AtSTick()'
+    return $m
+}
+function Stop-SeeWatch { Send-Game host '#AtS.on=false; System.LogAlways("[CHK] see watch off")' }
+# the states it went through; Blinks: on foot again after it had gone from sight;
+# Own: stretches in a vehicle other than the one named (by default the crew's)
+function Get-SeePath($Since, [string]$Vehicle = "AB1_player_start_tank") {
+    $l = @(Find-Log host '^\[CHK\] sees t=([\d.]+) (\S+) at (-?[\d.]+) (-?[\d.]+) (-?[\d.]+)' $Since -All)
+    $path = New-Object Collections.ArrayList; $seenFoot = $false; $gone = $false; $blinks = 0; $own = 0; $low = 9999.0; $last = $null
+    foreach ($x in $l) {
+        $g = $x.Match.Groups; $s = $g[2].Value; $z = [double]$g[5].Value
+        # (a spectator is at the world's origin, nothing to do with falling)
+        if ($s -ne "none" -and $s -ne "spect" -and $z -lt $low) { $low = $z }
+        if ($s -eq $last) { continue }
+        [void]$path.Add(("{0} {1} (z {2:N0})" -f $g[1].Value, $s, $z))
+        if ($s -eq "foot") { if ($seenFoot -and $gone) { $blinks++ }; $seenFoot = $true; $gone = $false }
+        elseif ($seenFoot) { $gone = $true }
+        if ($s -like "in:*" -and $s -ne "in:$Vehicle") { $own++ }
+        $last = $s
+    }
+    [pscustomobject]@{ Count = $l.Count; Path = ($path -join ', '); Blinks = $blinks; Own = $own; LowestZ = $low }
+}
 function Set-WatchGoal($Goal) { Send-Game host "#AtW.goal={x=$($Goal[0]),y=$($Goal[1]),z=$($Goal[2])}; AtW.last=nil; System.LogAlways(""[CHK] watch goal $($Goal -join ' ')"")" }
 
 # the watch lines after a mark, as objects

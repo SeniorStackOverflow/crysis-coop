@@ -16,6 +16,7 @@
 #include "GameRules.h"
 #include "CoopAgent.h"
 #include "CoopProps.h"
+#include "CoopText.h"
 #include "Game.h"
 #include "GameCVars.h"
 #include "Actor.h"
@@ -753,7 +754,19 @@ void CGameRules::OnChatMessage(EChatMessageType type, EntityId sourceId, EntityI
 	}	
 
 	if(CHUDTextChat *pChat = SAFE_HUD_FUNC_RET(GetMPChat()))
-		pChat->AddChatMessage(sourceId, msg, teamFaction, teamChatOnly);
+	{
+		// Crysis Coop: the AI companion's lines (asking a player to step away
+		// from what it blows up) in this game's language; a player's own chat
+		// as he wrote it
+		const char* translated = msg && CoopAgent::IsAgentPlayer(sourceId) ? CoopText::Tr(msg) : msg;
+		if (translated && translated != msg && strcmp(translated, msg))
+		{
+			CryLogAlways("[CoopChat] %s (shown in the game's language): %s", gEnv->pEntitySystem->GetEntity(sourceId) ? gEnv->pEntitySystem->GetEntity(sourceId)->GetName() : "?", msg);
+			pChat->AddChatMessage(sourceId, CoopText::Wide(translated).c_str(), teamFaction, teamChatOnly);
+		}
+		else
+			pChat->AddChatMessage(sourceId, msg, teamFaction, teamChatOnly);
+	}
 }
 
 //------------------------------------------------------------------------
@@ -792,6 +805,17 @@ void CGameRules::OnVehicleDestroyed(EntityId id)
 {
 	RemoveMinimapEntity(id);
 	RemoveSpawnGroup(id);
+
+	// Crysis Coop: told to the clients (the AI companion's game learns of a
+	// vehicle's destruction late or never: it fired rocket after rocket at a
+	// destroyed AA gun)
+	if (gEnv->bServer && CoopAI::IsCoopSession())
+	{
+		IEntity* pEntity = gEnv->pEntitySystem->GetEntity(id);
+		string idText;
+		idText.Format("%u", (unsigned)id);
+		CoopSendSync(16, 3, id, pEntity ? pEntity->GetName() : "", idText.c_str(), 0, 0.0f, 0);
+	}
 
 	if (gEnv->bServer)
 		CallScript(m_serverScript, "OnVehicleDestroyed", ScriptHandle(id));
@@ -1144,6 +1168,9 @@ void CGameRules::KillPlayer(CActor *pActor, bool dropItem, bool ragdoll, EntityI
 //------------------------------------------------------------------------
 void CGameRules::MovePlayer(CActor *pActor, const Vec3 &pos, const Ang3 &angles)
 {
+	// (off a ladder first: it pulls him back onto its line every frame)
+	if (pActor->IsPlayer() && !strcmp(pActor->GetActorClass(), CPlayer::GetActorClassType()))
+		static_cast<CPlayer*>(pActor)->CoopLeaveLadder(&pos);
 	CActor::MoveParams params(pos, Quat(angles));
 	pActor->GetGameObject()->InvokeRMI(CActor::ClMoveTo(), params, eRMI_ToClientChannel|eRMI_NoLocalCalls, pActor->GetChannelId());
 	pActor->GetEntity()->SetWorldTM(Matrix34::Create(Vec3(1,1,1), params.rot, params.pos));
@@ -3046,6 +3073,16 @@ void CGameRules::SendChatMessage(EChatMessageType type, EntityId sourceId, Entit
 	bool sspec=IsSpectator(sourceId);
 
 	ChatLog(type, sourceId, targetId, msg);
+
+	// Crysis Coop: the AI companion's lines (asking a player to step away
+	// from what it is about to blow up) in the middle of every player's
+	// screen too, each in his game's language (the HUD's messages are)
+	if (gEnv->bServer && msg && *msg && CoopAgent::IsAgentPlayer(sourceId))
+	{
+		IEntity* pSource = gEnv->pEntitySystem->GetEntity(sourceId);
+		CryLogAlways("[CoopChat] %s: %s (in the middle of every player's screen)", pSource ? pSource->GetName() : "?", msg);
+		SendTextMessage(eTextMessageCenter, msg, eRMI_ToAllClients);
+	}
 
 	if (gEnv->bServer)
 	{

@@ -51,9 +51,9 @@ Friends: Co-op game > Join a friend, and this code. It never changes.	Друзь
 Friends in the game: %s (%s directly)	Друзей в игре: %s (напрямую: %s)
 Friends in the game: %s	Друзей в игре: %s
 AI companion: in the game (AI agents: CrysisCoop.exe -coop_mcp)	ИИ-компаньон: в игре (для ИИ-агентов: CrysisCoop.exe -coop_mcp)
-AI companion: joining (%s s, under a minute)	ИИ-компаньон: подключается (%s с, меньше минуты)
-AI companion CANNOT JOIN: not in the game after %s s (companion.log). Turn it off and on to try again	ИИ-компаньон НЕ МОЖЕТ ВОЙТИ: не в игре через %s с (companion.log). Выключи и включи его, чтобы попробовать снова
-AI companion CANNOT JOIN: its game did not start, 5 tries (companion.log). Turn it off and on to try again	ИИ-компаньон НЕ МОЖЕТ ВОЙТИ: его игра не запустилась за 5 попыток (companion.log). Выключи и включи его, чтобы попробовать снова
+AI companion: joining...	ИИ-компаньон: подключается...
+AI companion CANNOT JOIN: nothing new for %s s (companion.log). Turn it off and on to try again	ИИ-компаньон НЕ МОЖЕТ ВОЙТИ: ничего нового уже %s с (companion.log). Выключи и включи его, чтобы попробовать снова
+AI companion CANNOT JOIN: its game started 5 times and did not get in (companion.log). Turn it off and on to try again	ИИ-компаньон НЕ МОЖЕТ ВОЙТИ: его игра запускалась 5 раз и не вошла (companion.log). Выключи и включи его, чтобы попробовать снова
 AI companion: started; joins when your game is ready (after the intro or a checkpoint load)	ИИ-компаньон: запущен; войдёт, когда твоя игра будет готова (после вступления или загрузки чекпоинта)
 AI companion: its game closed; starting it again (try %s of 5)	ИИ-компаньон: его игра закрылась; запускаю снова (попытка %s из 5)
 AI companion: starting...	ИИ-компаньон: запускается...
@@ -159,8 +159,9 @@ cannot reach the relay (internet connection?)	нет связи с ретран�
 this Windows has no WebSocket support (Windows 8 or later needed)	эта Windows не поддерживает WebSocket (нужна Windows 8 или новее)
 unknown error	неизвестная ошибка
 The host is loading the game. You will join again by yourself.	Хост загружает игру. Ты подключишься снова сам.
-AI companion cannot join: its game did not start. Esc > Co-op game: turn it off and on	ИИ-компаньон не может войти: его игра не запустилась. Esc > «Кооперативная игра»: выключи и включи его
+AI companion cannot join: its game started 5 times and did not get in. Esc > Co-op game: turn it off and on	ИИ-компаньон не может войти: его игра запускалась 5 раз и не вошла. Esc > «Кооперативная игра»: выключи и включи его
 AI companion cannot join your game. Esc > Co-op game: turn it off and on	ИИ-компаньон не может войти в твою игру. Esc > «Кооперативная игра»: выключи и включи его
+AI companion could not get in: its game starts again (try %s of 5)	ИИ-компаньон не смог войти: его игра запускается снова (попытка %s из 5)
 
 # ---- the console: what the player's commands answer (the log keeps English)
 [CoopSave] %s	[CoopSave] %s
@@ -203,3 +204,7 @@ Only the host saves and loads the co-op game	Сохраняет и загруж�
 The host loads the last checkpoint	Хост загружает последний чекпоинт
 There is no checkpoint of this campaign to load yet	У этой кампании ещё нет чекпоинта для загрузки
 Loading the last checkpoint	Загрузка последнего чекпоинта
+
+# ---- the AI companion in the chat
+%s, step away from the target: I'm about to fire a rocket at it	%s, отойди от цели: я сейчас выстрелю по ней из гранатомёта
+%s, step away from the target: I'm about to set off the C4	%s, отойди от цели: я сейчас взорву C4

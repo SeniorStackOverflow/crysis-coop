@@ -473,7 +473,7 @@ namespace
 	};
 
 	const STool s_tools[] = {
-		{ "observe", "Look at the game as the AI companion (the second player). Returns JSON: 'me' (health, suit, weapon and ammo, position, facing, vehicle), "
+		{ "observe", "Look at the game as the AI companion (the second player). Returns JSON: 'me' (health, suit, weapon and ammo, grenades, the LAW's rockets, C4 charges, position, facing, vehicle), "
 			"'order' (the current order and what the companion is doing now), 'teammates' (the human host and others: health, down, distance, compass direction, "
 			"bearing in degrees from where the companion looks: 0 ahead, 90 to the right, -90 to the left), 'enemies' (nearest 10: name, distance, direction, bearing, "
 			"visible, alerted 0-2, vehicle), 'vehicles' nearby, 'held' (the thing it carries, if any), 'events' and 'chat' since the last look. Call it often: every few seconds of play.",
@@ -507,6 +507,12 @@ namespace
 			"{\"type\":\"object\",\"properties\":{}}" },
 		{ "throw_grenade", "Throw a hand grenade at an enemy (by name from observe, or the best one: a group, or one behind cover). The companion throws on its own too in fights; it never throws when a teammate is close to the target or the way up is blocked.",
 			"{\"type\":\"object\",\"properties\":{\"enemy\":{\"type\":\"string\",\"description\":\"the enemy's name; empty = the best target\"}}}" },
+		{ "destroy_vehicle", "Destroy a vehicle: fire the LAW at it (rockets in 'me'), or walk up, plant C4 on it, go 17 m away and set it off. By name (from observe's vehicles), "
+			"or the best target: an enemy's vehicle with its crew in it, or one an objective wants destroyed. It does this on its own too; it never fires or sets off "
+			"a charge while one of its own (a player, a friendly soldier) is close to the target: it waits and asks him in the chat to step away.",
+			"{\"type\":\"object\",\"properties\":{\"vehicle\":{\"type\":\"string\",\"description\":\"the vehicle's name; empty = the best target\"},\"with\":{\"type\":\"string\",\"enum\":[\"any\",\"law\",\"c4\"]}}}" },
+		{ "detonate", "Set off the C4 the companion planted (once it is 17 m from it and nobody of its own is close to it).",
+			"{\"type\":\"object\",\"properties\":{}}" },
 		{ "switch_weapon", "Take the next weapon, or one by its class name (SCAR, FY71, SMG, Shotgun, SOCOM, DSG1, LAW...).",
 			"{\"type\":\"object\",\"properties\":{\"weapon\":{\"type\":\"string\",\"description\":\"empty = the next one\"}}}" },
 		{ "suit_mode", "Set the nanosuit mode.",
@@ -569,6 +575,12 @@ namespace
 		}
 		else if (name == "drop_thing") command = "drop";
 		else if (name == "throw_grenade") command = "grenade " + args->Str("enemy", "best");
+		else if (name == "destroy_vehicle")
+		{
+			const std::string with = args->Str("with", "any");
+			command = std::string(with == "law" ? "law " : with == "c4" ? "c4 " : "explosives ") + args->Str("vehicle", "best");
+		}
+		else if (name == "detonate") command = "detonate";
 		else if (name == "switch_weapon") command = "weapon " + args->Str("weapon", "next");
 		else if (name == "suit_mode") command = "suit " + args->Str("mode", "armor");
 		else if (name == "screenshot") command = "screenshot";

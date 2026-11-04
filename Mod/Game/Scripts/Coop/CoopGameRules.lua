@@ -405,12 +405,24 @@ function TeamInstantAction:RevivePlayer(channelId, player, keepEquip, atPos, atA
 			-- (many levels start their scripts from that output)
 			local spawnId = self.game:GetFirstSpawnLocation(0);
 			local spawn = spawnId and System.GetEntity(spawnId);
+			local here = player:GetWorldPos(g_Vectors.temp_v1);
 			if (spawn) then
 				pos = CopyVec(spawn:GetWorldPos(g_Vectors.temp_v1));
 				ang = CopyVec(spawn:GetAngles(g_Vectors.temp_v1));
 				found = true;
 				self.coopFirstSpawnPoint = spawn;
 				CoopLog("host starts at the level spawn point "..tostring(spawn:GetName()));
+			elseif (here and (math.abs(here.x) > 5 or math.abs(here.y) > 5) and tonumber(System.GetCVar("coop_test_old_spawn") or 0) ~= 1) then
+				-- no spawn point (Mine): the level's start puts the player where he
+				-- starts. Mostly this revive comes first and the start moves him on;
+				-- here it came after the start had put him by the camp and threw him
+				-- to the world's origin, outside the map: he fell and died, back to
+				-- the checkpoint before (the user's game of 2026-11-03). Where the
+				-- level put him he stays
+				pos = CopyVec(here);
+				ang = CopyVec(player:GetAngles(g_Vectors.temp_v1));
+				found = true;
+				CoopLog(string.format("host stays where the level's start put him (%.0f %.0f %.0f): no spawn point", pos.x, pos.y, pos.z));
 			end
 		end
 		self.coopHostSpawned = true;
@@ -861,11 +873,13 @@ function TeamInstantAction.Server:OnExplosion(explosion)
 	end
 end
 
--- a vehicle with enemies inside cannot be entered: its own check asks the AI
--- objects, which a client has not, so there the server's AI state decides
+-- a vehicle with enemies inside cannot be entered, as in single player: its
+-- own check let the host into camp_apc's back seat with its enemy driver in
+-- it (the user's game of 2026-11-03); a client has no AI objects, there the
+-- server's AI state decides
 local stockIsUsable = TeamInstantAction.IsUsable;
 function TeamInstantAction:IsUsable(srcId, objId)
-	if (objId and HUD and HUD.CoopIsVehicleCrewHostile and HUD.CoopIsVehicleCrewHostile(objId)) then
+	if (objId and srcId and HUD and HUD.CoopIsVehicleCrewHostile and HUD.CoopIsVehicleCrewHostile(objId, srcId)) then
 		return 0;
 	end
 	return stockIsUsable(self, srcId, objId);
@@ -1516,8 +1530,62 @@ local function CoopFreeSeat(v, preferred, playerId)
 	return nil;
 end
 
+-- the AI companion's player (by its name: it renames itself just after it is
+-- revived; nobody has that name yet: maybe it, see CoopProcessVehicleReturns)
+local function CoopIsCompanionPlayer(player)
+	return tonumber(System.GetCVar("coop_companion")) == 1 and player:GetName() == System.GetCVar("coop_agent_name");
+end
+
+-- the player's own vehicle the level seats him in with a story soldier at its
+-- gun: that seat is the companion's (CoopAgent.cpp CrewOf has the soldiers). It
+-- asks for it itself, nobody seats it here: the VTOL's back seats would take it
+local COOP_CREW_VEHICLES = { AB1_player_start_tank = true, Player_VTOL = true };
+
+-- a place for a friend's own vehicle next to that one: behind it, ahead, to the
+-- sides; no wall between them, ground about as high. Blind at +12,+12 it stood
+-- beside the tank's rail tunnel, over nothing: it fell 260 m with the one in it
+-- to the sea under the map (the user's game of 2026-10-26). nil: no place here
+function TeamInstantAction:CoopVehicleSpot(v)
+	local p = CopyVec(v:GetWorldPos(g_Vectors.temp_v1));
+	local f = CopyVec(v:GetDirectionVector(1));
+	local r = CopyVec(v:GetDirectionVector(0));
+	local ents = ent_static + ent_terrain;
+	-- (in the air, on water: nothing to stand on near below, none needed)
+	local flying = Physics.RayWorldIntersection({ x = p.x, y = p.y, z = p.z + 0.5 }, { x = 0, y = 0, z = -6 }, 1, ents, v.id, nil, g_HitTable) == 0;
+	-- (as far off as its own size: clear of this one, the same size again beyond; the
+	-- way looked at to the far end of the copy, what moves too: another vehicle standing
+	-- there, a wall 11 m behind a tank 6 m long; the review)
+	local bmin, bmax = v:GetLocalBBox();
+	local len = math.max(bmax.y, -bmin.y);
+	local wide = math.max(bmax.x, -bmin.x);
+	local ways = { { -(2 * len + 2), 0 }, { 2 * len + 2, 0 }, { 0, 2 * wide + 2 }, { 0, -(2 * wide + 2) }, { -(3 * len + 2), 0 }, { 3 * len + 2, 0 } };
+	for _, w in ipairs(ways) do
+		local dx = f.x * w[1] + r.x * w[2];
+		local dy = f.y * w[1] + r.y * w[2];
+		local reach = 1 + (w[1] ~= 0 and len or wide) / (math.abs(w[1]) + math.abs(w[2]));
+		if (Physics.RayWorldIntersection({ x = p.x, y = p.y, z = p.z + 1.5 }, { x = dx * reach, y = dy * reach, z = 0 }, 1, ents + ent_rigid + ent_sleeping_rigid, v.id, nil, g_HitTable) == 0) then
+			if (flying) then
+				return { x = p.x + dx, y = p.y + dy, z = p.z + 2 };
+			end
+			if (Physics.RayWorldIntersection({ x = p.x + dx, y = p.y + dy, z = p.z + 3 }, { x = 0, y = 0, z = -6 }, 1, ents, v.id, nil, g_HitTable) > 0
+				and math.abs(g_HitTable[1].pos.z - p.z) < 3) then
+				local floor = g_HitTable[1].pos.z;
+				-- (and nothing standing on it: a low car under the way looked at, lower down)
+				local top = Physics.RayWorldIntersection({ x = p.x + dx, y = p.y + dy, z = p.z + 3 }, { x = 0, y = 0, z = -6 }, 1, ents + ent_rigid + ent_sleeping_rigid, v.id, nil, g_HitTable) > 0 and g_HitTable[1].pos.z or floor;
+				if (top <= floor + 0.3) then
+					return { x = p.x + dx, y = p.y + dy, z = floor + 1 };
+				end
+			end
+		end
+	end
+	return nil;
+end
+
 function TeamInstantAction:CoopSpawnVehicleCopy(class, pos, ang, player)
-	self.coopVehicleCount = (self.coopVehicleCount or 0) + 1;
+	-- (the count starts anew after a Continue, a copy someone sits in came with the save)
+	repeat
+		self.coopVehicleCount = (self.coopVehicleCount or 0) + 1;
+	until (not System.GetEntityByName(class.."_coop_"..self.coopVehicleCount));
 	local v = System.SpawnEntity({ class = class, name = class.."_coop_"..self.coopVehicleCount,
 		position = { x = pos.x, y = pos.y, z = pos.z + 1 }, orientation = { x=0, y=1, z=0 } });
 	if (v) then
@@ -1576,30 +1644,64 @@ function TeamInstantAction:CoopProcessVehicleReturns()
 		return;
 	end
 	for id, job in pairs(self.coopVehicleReturns) do
+		local waiter = System.GetEntity(id);
+		-- (the AI companion renames itself just after it is revived: a moment for
+		-- that, or it is taken for a friend - an own tank it gets straight out of.
+		-- Its game can take over 1.5 s in a fight, up to 10 s then: the tank
+		-- stayed behind, saved with the next checkpoint. Never the host; a friend,
+		-- whom nothing tells from it yet, waits up to 15 s while it is not in)
+		if (_time >= job.t and waiter and waiter.id ~= g_localActorId and tonumber(System.GetCVar("coop_companion")) == 1
+			and waiter:GetName() ~= System.GetCVar("coop_agent_name") and not System.GetEntityByName(System.GetCVar("coop_agent_name"))) then
+			job.deadline = job.deadline or (_time + 15);
+			if (_time < job.deadline) then
+				job.t = _time + 0.5;
+			end
+		end
 		if (_time >= job.t) then
 			self.coopVehicleReturns[id] = nil;
 			local player = System.GetEntity(id);
-			if (player and self:CoopIsAlive(player)) then
+			-- (in that wait he may have got into something else himself: he stays there)
+			local linked = job.deadline and player and player.actor and player.actor:GetLinkedVehicleId();
+			if (player and self:CoopIsAlive(player) and not (linked and linked ~= (job.join or (job.rec and job.rec.id)))) then
+				local isCompanion = CoopIsCompanionPlayer(player);
 				if (job.join) then
 					local v = System.GetEntity(job.join);
+					-- (nor to a vehicle his leader has left in that wait)
+					local leader = job.deadline and self:CoopGetLeader(player.id);
+					if (leader and leader.actor and leader.actor:GetLinkedVehicleId() ~= job.join) then
+						v = nil;
+					end
 					if (v and v.vehicle and not v.vehicle:IsDestroyed()) then
 						local seat = CoopFreeSeat(v, nil, player.id);
-						if (seat) then
+						if (isCompanion and COOP_CREW_VEHICLES[v:GetName()]) then
+							-- (it asks for that gun itself)
+							CoopLog(tostring(player:GetName()).." takes the gun of "..tostring(v:GetName()).." itself");
+						elseif (seat) then
 							self:CoopPutIntoVehicle(player, v, seat);
+						elseif (isCompanion) then
+							-- no own vehicle for it: it only rides in the leader's, and got
+							-- straight out of that tank; on foot it follows
+							CoopLog(tostring(player:GetName()).." stays on foot: no seat free in "..tostring(v:GetName()));
 						else
 							-- all seats taken (story passengers): an own vehicle next to it
-							local p = v:GetWorldPos(g_Vectors.temp_v1);
-							local a = v:GetWorldAngles(g_Vectors.temp_v2);
-							local c = self:CoopSpawnVehicleCopy(v.class, { x = p.x + 12, y = p.y + 12, z = p.z + 2 }, CopyVec(a), player);
-							if (c and c.vehicle) then
-								self:CoopPutIntoVehicle(player, c, 1);
+							local spot = self:CoopVehicleSpot(v);
+							if (spot) then
+								local a = v:GetWorldAngles(g_Vectors.temp_v2);
+								local c = self:CoopSpawnVehicleCopy(v.class, spot, CopyVec(a), player);
+								if (c and c.vehicle) then
+									self:CoopPutIntoVehicle(player, c, 1);
+								end
+							else
+								CoopLog("no place for a vehicle for "..tostring(player:GetName()).." next to "..tostring(v:GetName()));
 							end
 						end
 					end
 				elseif (job.rec) then
 					local rec = job.rec;
 					local v = System.GetEntity(rec.id);
-					if (v and v.vehicle and v.vehicle:IsDestroyed()) then
+					-- (the companion: its old seat when it is free, no restored or own
+					-- vehicle, and the gun of the host's own vehicle it asks for itself)
+					if (v and v.vehicle and v.vehicle:IsDestroyed() and not isCompanion) then
 						-- the level's own vehicle: restore it instead of replacing it,
 						-- the story keeps referring to this very entity
 						v:SetWorldPos(rec.pos);
@@ -1610,15 +1712,15 @@ function TeamInstantAction:CoopProcessVehicleReturns()
 					end
 					if (v and v.vehicle and not v.vehicle:IsDestroyed()) then
 						local seat = CoopFreeSeat(v, rec.seat, player.id);
-						if (seat) then
+						if (seat and not (isCompanion and COOP_CREW_VEHICLES[v:GetName()])) then
 							self:CoopPutIntoVehicle(player, v, seat);
-						else
+						elseif (not isCompanion) then
 							local c = self:CoopSpawnVehicleCopy(rec.class, rec.pos, rec.ang, player);
 							if (c and c.vehicle) then
 								self:CoopPutIntoVehicle(player, c, 1);
 							end
 						end
-					else
+					elseif (not isCompanion) then
 						local c = self:CoopSpawnVehicleCopy(rec.class, rec.pos, rec.ang, player);
 						if (c and c.vehicle) then
 							self:CoopPutIntoVehicle(player, c, rec.seat or 1);

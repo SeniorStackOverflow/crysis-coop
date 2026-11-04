@@ -11,6 +11,8 @@
 
 #include <vector>
 
+struct ILoadGame;
+
 namespace CoopSave
 {
 	void Init();                                  // console variables and commands
@@ -42,6 +44,11 @@ namespace CoopSave
 	bool IsCoopSaveName(const char* name);
 	// CryAction writes a savegame to this file (CGame::OnSaveGame)
 	void OnEngineSave(const char* file);
+	// a coop savegame made after its checkpoint node's SaveDone (2026-11-04
+	// on) is marked (metadata "CoopSaveDone", CGame::OnSaveGame); a load
+	// reads the mark (CGame::OnLoadGame): an unmarked one gets SaveDone again
+	bool MarkSaveDone(const char* file);
+	void OnEngineLoad(ILoadGame* pLoadGame);
 
 	// ---- used by the co-op menu (CoopMenu) and the console commands
 	struct SCampaignInfo

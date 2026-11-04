@@ -6,6 +6,17 @@ version; the launcher updates itself.
 
 Newest first.
 
+## 0.12 — the AI companion blows up vehicles and climbs after you; checkpoints move the story on (2026-11-04)
+- **0.12.0** The AI companion uses the LAW and C4 on enemy and objective vehicles (and asks you to step away first),
+  follows you onto roofs, up ladders and over fences, takes the gun seat in the tank (Onslaught) and the VTOL
+  (Ascension), fights back from cover and against the reinforcements on Awakening, and no longer gets stray vehicles
+  of its own. Checkpoints now move the story on as in single player (Awakening's office objective, Strickland and
+  what follows); old campaigns get the missed step at their saved checkpoint, or by hand with
+  `coop_resend_savedone <checkpoint>`. After loads the tank's cannon fires and the companion gets back into your
+  vehicle. The companion joins after Continue and comes back faster; lower-spec friends and the companion can join
+  on Awakening and Core; moved players show at once, ladders and rolled barrels agree for everybody; a crash on a
+  left-hand pickup fixed.
+
 ## 0.11 — the AI companion grows up, saves and loads, the campaign plays through (2026-10-08 … 2026-10-25)
 
 0.11 ran to 47 releases before the numbering rules existed. Here they are by what they were about; every one but

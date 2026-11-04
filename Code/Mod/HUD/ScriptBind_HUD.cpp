@@ -70,7 +70,7 @@ void CScriptBind_HUD::RegisterMethods()
 	SCRIPT_REG_TEMPLFUNC(SetObjectiveEntity,"objective,entity");
 	SCRIPT_REG_TEMPLFUNC(DrawStatusText, "text");
 	SCRIPT_REG_TEMPLFUNC(SetUsability, "objId, message");
-	SCRIPT_REG_TEMPLFUNC(CoopIsVehicleCrewHostile, "vehicleId");
+	SCRIPT_REG_TEMPLFUNC(CoopIsVehicleCrewHostile, "vehicleId, userId");
 	SCRIPT_REG_TEMPLFUNC(CoopIsAirborne, "playerId");
 	SCRIPT_REG_FUNC(CoopIsPlayingCutscene);
 	SCRIPT_REG_FUNC(CoopLoadCheckpoint);
@@ -183,12 +183,13 @@ int CScriptBind_HUD::SetObjectiveEntity(IFunctionHandler *pH,const char* pObject
 	return pH->EndFunction();  
 }
 
-// Crysis Coop: a client's "enemies inside?" for a vehicle (the vehicle's own
-// check needs AI objects, which only the server has). false elsewhere.
-int CScriptBind_HUD::CoopIsVehicleCrewHostile(IFunctionHandler *pH, ScriptHandle vehicleId)
+// Crysis Coop: "enemies of his inside?" for a vehicle he would use (the
+// vehicle's own check let the host in with an enemy driver; a client has no
+// AI objects at all)
+int CScriptBind_HUD::CoopIsVehicleCrewHostile(IFunctionHandler *pH, ScriptHandle vehicleId, ScriptHandle userId)
 {
 	IVehicle* pVehicle = g_pGame->GetIGameFramework()->GetIVehicleSystem()->GetVehicle((EntityId)vehicleId.n);
-	return pH->EndFunction(CoopAI::IsVehicleCrewHostile(pVehicle));
+	return pH->EndFunction(CoopAI::IsVehicleCrewHostile(pVehicle, (EntityId)userId.n));
 }
 
 int CScriptBind_HUD::CoopIsAirborne(IFunctionHandler *pH, ScriptHandle playerId)

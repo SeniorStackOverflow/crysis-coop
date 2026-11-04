@@ -33,6 +33,7 @@
 #include "IVehicleSystem.h"
 #include "IPlayerProfiles.h"
 #include "ICryPak.h"
+#include "ILoadGame.h"
 #include "StringUtils.h"
 
 #include <algorithm>
@@ -40,6 +41,19 @@
 #include <set>
 #include <vector>
 #include <time.h>
+
+int CoopFlowResendSaveDone(const char* checkpoint); // Nodes/CoopFlowNodes.cpp
+
+namespace
+{
+	// testing: env COOP_TEST_OLD_SAVEDONE=1 = saves unmarked, nothing sent on
+	// after a load (as before 2026-11-04)
+	bool OldSaveDone()
+	{
+		static const bool s_old = getenv("COOP_TEST_OLD_SAVEDONE") != 0;
+		return s_old;
+	}
+}
 
 namespace
 {
@@ -73,6 +87,18 @@ namespace
 
 	// the 10 s after a load the world settles in (see Settle)
 	float s_settleUntil = -1.0f, s_settleAt = 0.0f;
+	// a checkpoint saved before its node sent SaveDone was loaded: sent on
+	// then (CoopFlowResendSaveDone), a moment after the load, the older one
+	// first; no checkpoint is saved meanwhile (it would lack them)
+	std::vector<string> s_resendSaveDone;
+	CTimeValue s_resendSaveDoneAt;
+	// the savegame loaded last has the mark of a save made after SaveDone
+	// (CGame::OnLoadGame: metadata "CoopSaveDone"; an older mod's savegame
+	// has none, whatever its progress file says)
+	bool s_loadedSaveDone = false;
+	// a pending checkpoint saw the dialog lock free after it was reached: a
+	// dialog busy now came after it (its SaveDone's own, often)
+	bool s_dialogFreeSeen = false;
 	float s_shieldUntil = -1.0f;    // coop_load_shield is on till then (the first seconds after a load)
 	float s_noMoveCheckUntil = -1.0f;    // a saved "no_move" with no staging is put off till then (ResyncNoMove)
 	float s_colliderCheckUntil = -1.0f;  // a saved collider off is given back till then (ResyncCollider)
@@ -285,7 +311,8 @@ namespace
 		string hostname;
 		std::map<string, CoopAI::SInventory> players;   // by player key, the host too
 		bool aiQuiet;       // saved with the other players' AI off (0.11.3+)
-		SProgress() : stamp(0), aiQuiet(false) {}
+		bool saveDone;      // its checkpoint node sent SaveDone first (2026-11-04+): what that starts is in the save
+		SProgress() : stamp(0), aiQuiet(false), saveDone(false) {}
 	};
 
 	string UserPath(const char* path)
@@ -333,6 +360,8 @@ namespace
 		text.Format("version=2\ncampaign=%s\nname=%s\nlevel=%s\nsave=%s\ncheckpoint=%s\ntime=%s\nstamp=%u\nhost=%s\nhostname=%s\naiquiet=%d\n",
 			p.campaign.c_str(), p.name.c_str(), p.level.c_str(), p.save.c_str(), p.checkpoint.c_str(), p.time.c_str(), p.stamp,
 			p.host.c_str(), p.hostname.c_str(), p.aiQuiet ? 1 : 0);
+		if (p.saveDone)
+			text += "savedone=1\n";
 		for (std::map<string, CoopAI::SInventory>::const_iterator it = p.players.begin(); it != p.players.end(); ++it)
 		{
 			const CoopAI::SInventory& inv = it->second;
@@ -395,6 +424,8 @@ namespace
 				p.hostname = value;
 			else if (key == "aiquiet")
 				p.aiQuiet = atoi(value.c_str()) != 0;
+			else if (key == "savedone")
+				p.saveDone = atoi(value.c_str()) != 0;
 			else if (key == "player")
 			{
 				// version 1 (mod 0.3): name current items ammo
@@ -784,8 +815,14 @@ namespace
 			return "the host is in the air";
 		// not in the middle of a story dialog: the load does not bring it back
 		// and its level's dialog lock would stay busy (no more story voices)
-		if (CoopAI::DialogBusy() && s_pendingFor < 60.0f)
+		// (a dialog that began after the checkpoint was reached - what its
+		// SaveDone started - is waited for longer: saved in the middle of it,
+		// the load would not finish it and what comes after it never came;
+		// the dialog lock's own watchdog frees a stuck one)
+		if (CoopAI::DialogBusy() && (s_pendingFor < 60.0f || (s_dialogFreeSeen && s_pendingFor < 180.0f)))
 			return "a story dialog is playing";
+		if (!s_resendSaveDone.empty())
+			return "a checkpoint's missed SaveDone is sent first";
 		return 0;
 	}
 
@@ -829,6 +866,9 @@ namespace
 
 	bool SaveCheckpoint(const string& name)
 	{
+		// (how long the save stood the game still: the user's checkpoints were
+		// 0.34-0.41 s frames, 2026-11-04)
+		const DWORD tStart = GetTickCount();
 		IGameFramework* pFramework = g_pGame->GetIGameFramework();
 		if (s_campaign.empty())
 			StartCampaign("");
@@ -842,6 +882,8 @@ namespace
 		progress.save = save;
 		progress.checkpoint = name;
 		progress.aiQuiet = true;
+		// (testing: COOP_TEST_OLD_SAVEDONE=1 saves as before, without it)
+		progress.saveDone = !OldSaveDone();
 		char stamp[64];
 		const time_t now = time(0);
 		strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
@@ -858,12 +900,15 @@ namespace
 		MarkRemotePlayersUnsaved(unsaved);
 		CaptureSaveableIds(save);
 		bool ok;
+		DWORD engineMs = 0;
 		s_lastEngineFile.clear();
 		{
 			SQuietAILog quiet;
 			const bool mp = gEnv->bMultiplayer;
 			gEnv->bMultiplayer = false;
+			const DWORD tEngine = GetTickCount();
 			ok = pFramework->SaveGame(save.c_str(), true, true, eSGR_QuickSave, true, name.c_str());
+			engineMs = GetTickCount() - tEngine;
 			gEnv->bMultiplayer = mp;
 		}
 		ClearUnsaved(unsaved);
@@ -901,6 +946,7 @@ namespace
 		Notify("@game_saved");
 		if (CoopCloud::Enabled())
 			UploadCheckpoint(progress);
+		CryLogAlways("[CoopSave] the save took %u ms (the engine's SaveGame %u ms)", (unsigned)(GetTickCount() - tStart), (unsigned)engineMs);
 		return true;
 	}
 
@@ -955,6 +1001,43 @@ namespace
 		VirtualProtect(p, 5, old, &old);
 		FlushInstructionCache(GetCurrentProcess(), p, 5);
 		return true;
+	}
+
+	// ---- a dialog's actor with no health ends the dialog at once (CryAction
+	// CDialogActorContext::Update: IActor::GetHealth() <= 0, "has died.
+	// Aborting."). A co-op player who is down is not dead, a friend revives
+	// him: the radio talk the host speaks stopped mid-line whenever he went
+	// down and was never played again (the user's game of 2026-11-02). That
+	// call reads a player's health as at least 1 in a co-op game; the AI's as
+	// it is. (testing: COOP_TEST_OLD_DIALOG=1 in the environment leaves it)
+	const unsigned DIALOG_HEALTH_RVA = 0x1C7168;   // CryAction 6156: mov edx,[eax+60h]; call edx (ecx: the actor, eax: its vtable)
+	const unsigned char DIALOG_HEALTH_CALL[5] = { 0x8B, 0x50, 0x60, 0xFF, 0xD2 };
+
+	int __fastcall DialogActorHealth(IActor* pActor)
+	{
+		const int health = pActor->GetHealth();
+		return health <= 0 && pActor->IsPlayer() && CoopAI::IsCoopSession() ? 1 : health;
+	}
+
+	void PatchDialogHealth()
+	{
+		static bool s_done = false;
+		if (s_done || getenv("COOP_TEST_OLD_DIALOG"))
+			return;
+		s_done = true;
+		HMODULE h = GetModuleHandleA("CryAction.dll");
+		unsigned char* p = h ? (unsigned char*)h + DIALOG_HEALTH_RVA : 0;
+		DWORD old = 0;
+		if (!p || memcmp(p, DIALOG_HEALTH_CALL, 5) || !VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old))
+		{
+			CryLogAlways("[CoopSave] this CryAction.dll is not the one known: a dialog ends when its speaker goes down");
+			return;
+		}
+		p[0] = 0xE8;
+		*(int*)(p + 1) = (int)((DWORD)&DialogActorHealth - (DWORD)(p + 5));
+		VirtualProtect(p, 5, old, &old);
+		FlushInstructionCache(GetCurrentProcess(), p, 5);
+		CryLogAlways("[CoopSave] a dialog goes on when its speaker is down (revived)");
 	}
 
 	// ---- what the AI perceived, after a load. Each soldier and AI vehicle
@@ -1017,7 +1100,9 @@ namespace
 		std::map<EntityId, IEntity*> before;        // every entity before it
 		std::map<EntityId, bool> alive;             // the AI's actors: alive before it
 		std::vector<int> channels;                  // the friends' channels
-		SKeep() : on(false) {}
+		EntityId hostVehicle;                       // the host's seat before it (alive)
+		int hostSeat;
+		SKeep() : on(false), hostVehicle(0), hostSeat(-1) {}
 	};
 	SKeep s_keep;
 
@@ -1092,6 +1177,12 @@ namespace
 			return false;
 		}
 		s_keep.on = true;
+		if (IVehicle* pVehicle = pLocal && pLocal->GetHealth() > 0 ? pLocal->GetLinkedVehicle() : 0)
+			if (IVehicleSeat* pSeat = pVehicle->GetSeatForPassenger(pLocal->GetEntityId()))
+			{
+				s_keep.hostVehicle = pVehicle->GetEntityId();
+				s_keep.hostSeat = (int)pSeat->GetSeatId();
+			}
 		// a vehicle's seats are the save's after the load
 		for (size_t i = 0; i < players.size(); ++i)
 			if (IVehicle* pVehicle = players[i]->GetLinkedVehicle())
@@ -1624,10 +1715,54 @@ namespace
 			c.held, c.orphans, c.orphansVisible, c.nobodyHidden + c.nobodyVisible, c.nobodyHidden, c.other);
 	}
 
+	// A vehicle's gun knows its vehicle (hostId) only from its own saved data.
+	// CryAction's load hands an entity the next one's data from a slot something
+	// else holds on (coop_load_ids 0); a gun that got none keeps hostId 0, and
+	// every later checkpoint saves it so. Such a gun looks for its shells in the
+	// pockets of whoever uses it, not in the vehicle: the main gun of the host's
+	// tank never fired while the HUD showed the tank's 30 shells, the coaxial gun
+	// (it needs none) did (the user's game of 2026-11-02, 0 of 126 vehicle guns
+	// on their vehicles in his saves). Single player has each on its vehicle.
+	// (testing: COOP_TEST_NO_REMOUNT=1 in the environment leaves them)
+	void RemountVehicleWeapons()
+	{
+		if (!gEnv->bServer || getenv("COOP_TEST_NO_REMOUNT"))
+			return;
+		IGameFramework* pFramework = g_pGame->GetIGameFramework();
+		int fixed = 0, all = 0;
+		string names;
+		IVehicleIteratorPtr pIt = pFramework->GetIVehicleSystem()->CreateVehicleIterator();
+		while (IVehicle* pVehicle = pIt->Next())
+			for (int i = 0, n = pVehicle->GetWeaponCount(); i < n; ++i)
+			{
+				IItem* pItem = pFramework->GetIItemSystem()->GetItem(pVehicle->GetWeaponId(i));
+				IWeapon* pWeapon = pItem ? pItem->GetIWeapon() : 0;
+				// (a vehicle's gun only: after such a load its list could name
+				// something else, a rifle someone carries. CryAction gives a seat's
+				// gun its vehicle whether it can be mounted or not: the Warrior's
+				// cannon cannot)
+				CItem* pI = static_cast<CItem*>(pItem);
+				IActor* pOwner = pItem ? pFramework->GetIActorSystem()->GetActor(pItem->GetOwnerId()) : 0;
+				if (!pWeapon || (!pI->IsMounted() && pI->IsMountable()) || (pOwner && pOwner->GetInventory() && pOwner->GetInventory()->FindItem(pItem->GetEntityId()) >= 0))
+					continue;
+				++all;
+				if (pWeapon->GetHostId() == pVehicle->GetEntityId())
+					continue;
+				if (fixed < 3)
+					names += string().Format("%s%s of %s", names.empty() ? "" : ", ", pItem->GetEntity()->GetClass()->GetName(), pVehicle->GetEntity()->GetName());
+				pWeapon->SetHostId(pVehicle->GetEntityId());
+				++fixed;
+			}
+		if (fixed)
+			CryLogAlways("[CoopSave] after the load %d of %d vehicle guns were not on their vehicles (their ammo looked for in the gunner's pockets: %s%s): put on them again",
+				fixed, all, names.c_str(), fixed > 3 ? "..." : "");
+	}
+
 	// after a load (coop_load_rearm 0: not, for testing)
 	void RearmAfterLoad()
 	{
 		const SItemCensus loaded = CountItems();
+		RemountVehicleWeapons();
 		ICVar* pRearm = gEnv->pConsole->GetCVar("coop_load_rearm");
 		if (!pRearm || pRearm->GetIVal())
 			RearmSoldiers();
@@ -1750,8 +1885,20 @@ namespace
 			const int team = pRules ? pRules->GetTeam(pLocal->GetEntityId()) : 0;
 			IVehicle* pVehicle = pLocal->GetLinkedVehicle();
 			IVehicleSeat* pSeat = pVehicle ? pVehicle->GetSeatForPassenger(pLocal->GetEntityId()) : 0;
-			// (in his vehicle's seat: a revive on the ground would take him out of it there)
-			if (pSeat)
+			// (in his vehicle's seat: a revive on the ground would take him out of it there.
+			// Alive in the same seat as before the load: nothing to tell. A revive
+			// there dropped him out of the vehicle in the clients' games for good -
+			// CActor::Revive clears the actor's vehicle link and the seat, still
+			// holding him, refuses to take him again; the AI companion then never
+			// got into the tank with the host again, the user's game of 2026-11-02.
+			// testing: COOP_TEST_OLD_REVIVE=1 in the environment revives him there)
+			if (pSeat && s_keep.hostVehicle == pVehicle->GetEntityId() && s_keep.hostSeat == (int)pSeat->GetSeatId() && !getenv("COOP_TEST_OLD_REVIVE"))
+			{
+				// (his health as loaded: the revive sent it)
+				pA->GetGameObject()->ChangedNetworkState(CPlayer::ASPECT_HEALTH);
+				CryLogAlways("[CoopSave] the host stays in his seat of %s through the load: the clients keep him there", pVehicle->GetEntity()->GetName());
+			}
+			else if (pSeat)
 				pA->GetGameObject()->InvokeRMI(CActor::ClReviveInVehicle(), CActor::ReviveInVehicleParams(pVehicle->GetEntityId(), pSeat->GetSeatId(), team),
 					eRMI_ToAllClients | eRMI_NoLocalCalls);
 			else
@@ -1764,7 +1911,11 @@ namespace
 		{
 			CoopAI::ResyncChannel(s_keep.channels[i]);
 			if (pRules)
+			{
 				pRules->CoopSendObjectives(s_keep.channels[i]);
+				// (an AI companion forgets which vehicles were destroyed since)
+				pRules->CoopSendSync(16, 4, 0, "", "", 0, 0.0f, s_keep.channels[i]);
+			}
 			CoopAI::QueueObjectiveResend(s_keep.channels[i]);
 		}
 		CryLogAlways("[CoopSave] the friends' games follow the load: %d removed (made after the save), %d made again, %d soldiers back, %d dead, %d things picked up again",
@@ -2154,7 +2305,13 @@ namespace
 			{
 				IVehicleSeat* pSeat = pVehicle->GetSeatById(id);
 				const EntityId passenger = pSeat ? pSeat->GetPassenger(true) : 0;
-				if (!passenger || pActors->GetActor(passenger))
+				if (!passenger)
+					continue;
+				// (a player the save has in the seat who is not in it now - the
+				// seats were emptied before the load, the load wrote his id back:
+				// CVehicleSeat::Enter refuses him then, thinking him seated)
+				IActor* pPassenger = pActors->GetActor(passenger);
+				if (pPassenger && !(pPassenger->IsPlayer() && pPassenger->GetLinkedVehicle() != pVehicle))
 					continue;
 				pSeat->Exit(false, true);
 				CryLogAlways("[CoopSave] %s: seat %s of %s held a passenger who is not in the game (id %u): %s", when, pSeat->GetSeatName(),
@@ -2206,6 +2363,7 @@ namespace
 			if (pRearmTrace && pRearmTrace->GetIVal())
 				CryLogAlways("[CoopTest] before LoadGame: %d soldiers not armed", RearmSoldiers(true));
 			const DWORD t0 = GetTickCount();
+			s_loadedSaveDone = false;
 			ok = pFramework->LoadGame(s_load.save.c_str(), true, true);
 			CryLogAlways("[CoopSave] the saved game took %.1f s to load", (GetTickCount() - t0) / 1000.0f);
 			if (pRearmTrace && pRearmTrace->GetIVal())
@@ -2340,6 +2498,36 @@ namespace
 				CaptureSaveableIds(s_load.save);
 		}
 		CoopText::Say("[CoopSave] progress loaded: %s, checkpoint %s (saved %s)", s_load.level.c_str(), s_load.checkpoint.c_str(), s_load.time.c_str());
+		// saved by the mod before 2026-11-04 (the savegame has no mark): its
+		// checkpoint node's SaveDone (an objective, a dialog, Fleet's lift...)
+		// never came and is not in the save; it comes now, as when the
+		// checkpoint was reached. The campaign's checkpoint before it too when
+		// that one is older, of this level and also saved so: an F5 save
+		// ("manual") after Mine_04 or Fleet_07 lacks their chains as well
+		s_resendSaveDone.clear();
+		if (!s_loadedSaveDone && !OldSaveDone())
+		{
+			// (the campaign's other checkpoint: the one whose savegame is not
+			// the loaded one; when the previous one was loaded, the newer)
+			SProgress a, b, other;
+			if (!s_campaign.empty())
+			{
+				const bool haveA = ReadProgress(CampaignFile(s_campaign, "progress.txt"), a);
+				const bool haveB = ReadProgress(CampaignFile(s_campaign, "progress_prev.txt"), b);
+				if (haveB && stricmp(b.save.c_str(), s_load.save.c_str()))
+					other = b;
+				else if (haveA && stricmp(a.save.c_str(), s_load.save.c_str()))
+					other = a;
+			}
+			if (!other.save.empty() && stricmp(other.save.c_str(), s_load.save.c_str()) && !other.saveDone
+				&& !stricmp(other.level.c_str(), s_load.level.c_str()) && other.stamp && other.stamp < s_load.stamp
+				&& stricmp(other.checkpoint.c_str(), s_load.checkpoint.c_str()))
+				s_resendSaveDone.push_back(other.checkpoint);
+			s_resendSaveDone.push_back(s_load.checkpoint);
+			CryLogAlways("[CoopSave] the savegame is of the mod before 2026-11-04 (no SaveDone mark): checkpoint %s%s%s gets its SaveDone in a moment",
+				s_load.checkpoint.c_str(), s_resendSaveDone.size() > 1 ? ", and the one before it, " : "", s_resendSaveDone.size() > 1 ? s_resendSaveDone[0].c_str() : "");
+		}
+		s_resendSaveDoneAt = gEnv->pTimer->GetAsyncTime() + CTimeValue(1.0f);
 		s_worldSave = s_load.save;
 		if (s_loadPrevious)
 		{
@@ -2483,6 +2671,19 @@ namespace
 	{
 		CoopSave::SaveNow();
 	}
+
+	// a campaign whose checkpoint's SaveDone never came (the mod before
+	// 2026-11-04) and no load brings it: sent by hand (the host)
+	void CmdResendSaveDone(IConsoleCmdArgs* pArgs)
+	{
+		if (!gEnv->bServer || pArgs->GetArgCount() < 2)
+		{
+			CoopText::Say("usage (the host): coop_resend_savedone <checkpoint name, e.g. Mine_04>");
+			return;
+		}
+		const int sent = CoopFlowResendSaveDone(pArgs->GetArg(1));
+		CoopText::Say("[CoopSave] SaveDone of checkpoint %s sent on: %d node(s)", pArgs->GetArg(1), sent);
+	}
 }
 
 void CoopSave::Init()
@@ -2525,6 +2726,8 @@ void CoopSave::Init()
 	gEnv->pConsole->AddCommand("coop_campaigns", CmdCampaigns, 0, CoopText::ForConsole("Crysis Coop: the co-op campaigns on this PC and in the cloud"));
 	gEnv->pConsole->AddCommand("coop_campaign_delete", CmdDelete, 0, CoopText::ForConsole("Crysis Coop: delete a co-op campaign: coop_campaign_delete <number or name>"));
 	gEnv->pConsole->AddCommand("coop_save", CmdSave, 0, CoopText::ForConsole("Crysis Coop: the host saves the co-op progress now"));
+	gEnv->pConsole->AddCommand("coop_resend_savedone", CmdResendSaveDone, 0,
+		"Crysis Coop: coop_resend_savedone <checkpoint> sends that checkpoint's SaveDone on in the level again (repairs a campaign saved before 2026-11-04)");
 }
 
 void CoopSave::OnLoadingStart(const char* levelName)
@@ -2539,6 +2742,7 @@ void CoopSave::OnLoadingStart(const char* levelName)
 	s_levelStartSaved = false;
 	s_quietUntil = -1.0f;
 	s_quieted.clear();
+	s_resendSaveDone.clear();
 	// coop_continue: some other level than the saved one (coop_host, a level
 	// change): no load then
 	if ((s_loadState == eLS_WaitMap || s_loadState == eLS_WaitLevel) && stricmp(ShortLevelName(levelName), s_load.level.c_str()))
@@ -2552,6 +2756,7 @@ void CoopSave::OnLoadingStart(const char* levelName)
 
 void CoopSave::OnLevelReady(const char* levelName)
 {
+	PatchDialogHealth();
 	s_readyLevel = ShortLevelName(levelName);
 	s_levelStartSaved = s_loadState == eLS_WaitLevel;
 }
@@ -2567,6 +2772,18 @@ void CoopSave::OnEngineSave(const char* file)
 		s_engineSaveDir = s_lastEngineFile.substr(0, name - s_lastEngineFile.c_str());
 }
 
+bool CoopSave::MarkSaveDone(const char* file)
+{
+	// (testing: COOP_TEST_OLD_SAVEDONE=1 saves as before 2026-11-04, unmarked)
+	return IsCoopSaveName(file) && !OldSaveDone();
+}
+
+void CoopSave::OnEngineLoad(ILoadGame* pLoadGame)
+{
+	int mark = 0;
+	s_loadedSaveDone = pLoadGame && pLoadGame->GetMetadata("CoopSaveDone", mark) && mark != 0;
+}
+
 void CoopSave::RequestCheckpoint(const char* name)
 {
 	if (!gEnv->bServer || s_readyLevel.empty() || s_loadState != eLS_None)
@@ -2575,6 +2792,7 @@ void CoopSave::RequestCheckpoint(const char* name)
 	s_pendingName = name && name[0] ? name : "checkpoint";
 	s_pendingFor = 0.0f;
 	s_retryTimer = 0.0f;
+	s_dialogFreeSeen = false;
 	CryLogAlways("[CoopSave] checkpoint %s reached", s_pendingName.c_str());
 	// the place the team goes back to when everybody is down; at a story
 	// checkpoint the downed come back (the rules decide, see CoopOnCheckpoint)
@@ -2832,6 +3050,21 @@ void CoopSave::Update(float frameTime)
 	if (!g_pGame)
 		return;
 	UpdateContinue();
+	if (gEnv->bServer && !s_resendSaveDone.empty() && s_loadState == eLS_None && gEnv->pTimer->GetAsyncTime() >= s_resendSaveDoneAt)
+	{
+		// (one at a time, 3 s apart: their dialogs wait for each other through
+		// the level's own dialog token then, not started in the same moment)
+		const string name = s_resendSaveDone.front();
+		s_resendSaveDone.erase(s_resendSaveDone.begin());
+		s_resendSaveDoneAt = gEnv->pTimer->GetAsyncTime() + CTimeValue(3.0f);
+		const int sent = CoopFlowResendSaveDone(name.c_str());
+		if (sent)
+			CryLogAlways("[CoopSave] checkpoint %s was saved before its SaveDone reached the level (the mod before 2026-11-04): sent on now (%d)", name.c_str(), sent);
+		else
+			CryLogAlways("[CoopSave] checkpoint %s: no checkpoint node of that name goes on from SaveDone here", name.c_str());
+	}
+	if (s_pending && !CoopAI::DialogBusy())
+		s_dialogFreeSeen = true;
 	if (gEnv->bServer && gEnv->pPhysicalWorld)
 		Settle();
 	if (gEnv->bServer && s_noMoveCheckUntil >= 0.0f)

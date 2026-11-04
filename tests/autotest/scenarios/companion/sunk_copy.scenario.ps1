@@ -204,13 +204,15 @@
             Send-Game host "pl_debugFallDamage 1"
             Pause-Game 8
             # flat: the terrain 5 m round within $Flat m; open: nothing static or
-            # rigid within 6 m at 1.2 m up, nothing over it, no water
-            Send-Game host '#function AtSF(x,y) local z0=System.GetTerrainElevation({x=x,y=y,z=0}); local lo,hi=z0,z0; local m=ent_static+ent_rigid+ent_sleeping_rigid; for i=0,7 do local cx,cy=math.cos(i*0.785),math.sin(i*0.785); local z=System.GetTerrainElevation({x=x+5*cx,y=y+5*cy,z=0}); if z<lo then lo=z end if z>hi then hi=z end if Physics.RayWorldIntersection({x=x,y=y,z=z0+1.2},{x=6*cx,y=6*cy,z=0},1,m,g_localActorId,nil,g_HitTable)>0 then return nil end end; if Physics.RayWorldIntersection({x=x,y=y,z=z0+30},{x=0,y=0,z=-30.6},1,m+512,g_localActorId,nil,g_HitTable)>0 then return nil end return z0,hi-lo end'
-            # (the flattest within 48 m of a center, the host's start first; one
-            # center a command: all of them in one crashed the host in
-            # CryScriptSystem, 261023-234609)
+            # rigid within 6 m at 1.2 m up, nothing over it, no water (not by a ray:
+            # Lua's ray with ent_water crashed the host at a rice paddy's water near the
+            # 2nd center, CryScriptSystem+0x3CE57, a hit with no collider:
+            # probe-ray-null-collider)
+            Send-Game host '#function AtSF(x,y) local z0=System.GetTerrainElevation({x=x,y=y,z=0}); local lo,hi=z0,z0; local m=ent_static+ent_rigid+ent_sleeping_rigid; for i=0,7 do local cx,cy=math.cos(i*0.785),math.sin(i*0.785); local z=System.GetTerrainElevation({x=x+5*cx,y=y+5*cy,z=0}); if z<lo then lo=z end if z>hi then hi=z end if Physics.RayWorldIntersection({x=x,y=y,z=z0+1.2},{x=6*cx,y=6*cy,z=0},1,m,g_localActorId,nil,g_HitTable)>0 then return nil end end; if Physics.RayWorldIntersection({x=x,y=y,z=z0+30},{x=0,y=0,z=-30.6},1,m,g_localActorId,nil,g_HitTable)>0 then return nil end; local w=CryAction.GetWaterInfo({x=x,y=y,z=z0+0.2}); if w and w>z0-0.6 then return nil end return z0,hi-lo end'
+            # (the flattest within 48 m of a center, the host's start first, one
+            # center a command)
             # in the level's play area: a ForbiddenArea (the Rescue start is
-            # by its edge) hurts a player outside it 35 a second after 5 s,
+            # by its edge) hurts a player in its shape 35 a second after 5 s,
             # a test (261023-233536: "type=punish" 22 times, down). The host
             # tries each spot: no area counting down for him there.
             $fs = $null

@@ -661,6 +661,12 @@ public:
 	void RequestGrabOnLadder(ELadderActionType reason);
 	void GrabOnLadder(ELadderActionType reason);
 	void RequestLeaveLadder(ELadderActionType reason);
+	// Crysis Coop: the ladder a grab asks for, as IsLadderUsable sets it (the AI
+	// companion's: it knows the ladder, its look need not be on it)
+	void CoopSetLadder(const Vec3& top, const Vec3& bottom, const Vec3& orient);
+	// Crysis Coop: on (or stepping off the top of) a ladder: off it (a teleport,
+	// a put-back: the ladder pulls one back onto its line every frame)
+	void CoopLeaveLadder(const Vec3* pTo = 0);
 	void LeaveLadder(ELadderActionType reason);
 
 	bool UpdateLadderAnimation(ELadderState eLS, ELadderDirection eLDIR, float time = 0.0f);

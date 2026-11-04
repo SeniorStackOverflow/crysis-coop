@@ -25,7 +25,17 @@
             Send-Game host "coop_god 1"
             Pause-Game 5
             Send-Game host ('#local keep={}; for _,n in ipairs({' + $foeList + '}) do local e=System.GetEntityByName(n); if e then keep[e.id]=true end end; local k=0; for _,e in ipairs(System.GetEntitiesInSphere({x=1185,y=2097,z=244},400) or {}) do if e.actor and not e.actor:IsPlayer() and e.actor:GetHealth()>0 and not keep[e.id] then g_gameRules:CreateHit(e.id,g_localActorId,g_localActorId,9000,nil,nil,nil,"bullet"); k=k+1 end end; System.LogAlways("[CHK] others shot: "..k)')
-            Send-Game host ('#local at={{1214,2088},{1216,2094},{1214,2100},{1216,2106}}; local n=0; for i,nm in ipairs({' + $foeList + '}) do local e=System.GetEntityByName(nm); if e and e.actor:GetHealth()>0 then local t={x=at[i][1],y=at[i][2],z=0}; t.z=System.GetTerrainElevation(t)+0.3; e:SetWorldPos(t); n=n+1 end end; System.LogAlways("[CHK] foes placed: "..n)')
+            # (each where it and the companion's start see each other - the
+            # field rolls: at x 1214-1216 the ground hid them both ways, 1% seen,
+            # the companion 39 frames with him out of sight)
+            Send-Game host '#AtF={c={x=1183.5,y=2096.5}}; AtF.c.z=System.GetTerrainElevation({x=AtF.c.x,y=AtF.c.y,z=0})+1.6; function AtF.sees(p) local a={x=p.x,y=p.y,z=p.z+1.4}; return Physics.RayWorldIntersection(a,{x=AtF.c.x-a.x,y=AtF.c.y-a.y,z=AtF.c.z-a.z},1,ent_terrain+ent_static,nil,nil,g_HitTable)==0 end'
+            Send-Game host ('#local ys={2088,2094,2100,2106}; local n,seen=0,0; for i,nm in ipairs({' + $foeList + '}) do local e=System.GetEntityByName(nm); if e and e.actor:GetHealth()>0 then local best=nil; for _,x in ipairs({1214,1210,1206,1202,1218,1198}) do for _,dy in ipairs({0,-2,2,-4,4}) do local t={x=x,y=ys[i]+dy,z=0}; t.z=System.GetTerrainElevation(t); if not best and AtF.sees(t) then best=t end end end; if best then seen=seen+1 else best={x=1214,y=ys[i],z=0}; best.z=System.GetTerrainElevation(best) end; best.z=best.z+0.3; e:SetWorldPos(best); n=n+1 end end; System.LogAlways("[CHK] foes placed: "..n.." ("..seen.." in sight of its start)")')
+            # (the farm's soldiers are still switched off by the level at this
+            # point of a new game - hidden, no AI: they never fought here, every
+            # run since 10-17. Switched on as the level does it)
+            $mE = New-Mark
+            Send-Game host ('#local n=0; for _,nm in ipairs({' + $foeList + '}) do local e=System.GetEntityByName(nm); if e and e.actor:GetHealth()>0 then if e:IsHidden() then e:Event_Enable() end; n=n+1 end end; System.LogAlways("[CHK] foes switched on: "..n)')
+            Require ($null -ne (Wait-Log host '^\[CHK\] foes switched on: [34]' 10 $mE)) "the soldiers switched on"
             Send-Game host '#local c=System.GetEntityByName("Companion"); local function g(x,y) return {x=x,y=y,z=System.GetTerrainElevation({x=x,y=y,z=0})+0.5} end; g_gameRules.game:MovePlayer(g_localActorId,g(1168.3,2096.5),{x=0,y=0,z=0}); g_gameRules.game:MovePlayer(c.id,g(1183.5,2096.5),{x=0,y=0,z=0}); System.LogAlways("[CHK] players placed")'
             Send-Agent "free" | Out-Null
             Require ($null -ne (Find-Log host '^\[CHK\] foes placed: [34]' -Last)) "three or four soldiers in the field"

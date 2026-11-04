@@ -625,15 +625,15 @@ namespace
 				if (state == 2)
 					status = "AI companion: in the game (AI agents: CrysisCoop.exe -coop_mcp)";
 				else if (state == 1 && secs < CoopAgent::JOIN_TIMEOUT)
-					status.Format("AI companion: joining (%d s, under a minute)", secs);
+					status = "AI companion: joining...";
 				else if (state == 1)
 				{
-					status.Format("AI companion CANNOT JOIN: not in the game after %d s (companion.log). Turn it off and on to try again", secs);
+					status.Format("AI companion CANNOT JOIN: nothing new for %d s (companion.log). Turn it off and on to try again", secs);
 					failed = true;
 				}
 				else if (state == 3)
 				{
-					status = "AI companion CANNOT JOIN: its game did not start, 5 tries (companion.log). Turn it off and on to try again";
+					status = "AI companion CANNOT JOIN: its game started 5 times and did not get in (companion.log). Turn it off and on to try again";
 					failed = true;
 				}
 				else if (state == 4)

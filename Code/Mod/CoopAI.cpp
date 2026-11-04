@@ -57,6 +57,7 @@ namespace
 {
 	void CmdTestVehMirror(IConsoleCmdArgs* pArgs);
 	void CmdTestParts(IConsoleCmdArgs* pArgs);
+	void CmdTestDialogs(IConsoleCmdArgs* pArgs);
 }
 
 namespace
@@ -71,6 +72,8 @@ namespace
 	int s_totalAIShots = 0;
 	void ResetSync();
 	void ResetTurretSync();
+	void RefreshVehicleSkeletons();
+	void UpdateSkeletonRefresh();
 	void CaptureHideBase();
 	void UpdateVehicleMirror(float frameTime);
 	void SendVehicleStates(int channelId);
@@ -812,6 +815,7 @@ namespace
 			"Crysis Coop: while more voices than this play, the less important new sounds (priority over 45, as in single player) do not start: FMOD mixes 64 at most, the others are not heard (0 = every sound starts)");
 		gEnv->pConsole->AddCommand("coop_sound_census", CmdSoundCensus, 0, "Crysis Coop: log the sounds the entities play now (playing, virtual, waiting for their data) and the most frequent ones");
 		gEnv->pConsole->AddCommand("coop_test_vehmirror", CmdTestVehMirror, 0, "Crysis Coop testing: coop_test_vehmirror <vehicle name>: this client moves its copy of that vehicle by the server's states from now on (as when the copy got stuck)");
+		gEnv->pConsole->AddCommand("coop_test_dialogs", CmdTestDialogs, 0, "Crysis Coop testing: coop_test_dialogs: the level's story dialogs and who speaks them now (server)");
 		gEnv->pConsole->AddCommand("coop_test_parts", CmdTestParts, 0, "Crysis Coop testing: coop_test_parts <vehicle name>: the vehicle's parts, which of them a gun's seat turns and where they point");
 		gEnv->pConsole->RegisterInt("coop_turret_apply", 3, 0, "Crysis Coop: how a vehicle gun's turn received from the one at it is put on this machine's copy: 3 = SetLocalBaseTM (relative to its parent part; CryAction's own rotation starts from it), 2 = SetLocalTM only, 1 = the engine's network slot of the part, 0 = not at all");
 		gEnv->pConsole->RegisterInt("coop_agent_look_net", 1, 0, "Crysis Coop: 1 = the AI companion's turns are sent to the server at once, as a mouse turn is (0: only with its key presses, as before; testing)");
@@ -882,6 +886,42 @@ namespace
 	void CmdDumpEntities(IConsoleCmdArgs* pArgs)
 	{
 		DumpEntities(pArgs->GetArgCount() > 1 ? pArgs->GetArg(1) : "manual");
+	}
+
+	// A level's entities of a higher spec than e_obj_quality are not loaded (the
+	// entity system's load, MinSpec). The companion runs at spec 1, a friend at
+	// his own: their games lacked what the host's has. Most go unnoticed, but
+	// items are bound by their ids: the 2 shotguns of spec 2 on Mine, the
+	// weapons of spec 2 on Core, and nobody of a lower spec could join there
+	// ("Failed ReconfigureObject 1", then time-outs, 3 of 3). A client loads as
+	// many entities as the host loaded. Only those: the same setting decides the
+	// 3D engine's brushes and vegetation, loaded before them, and each player's
+	// own setting stays for what he draws, so it changes at the first of the
+	// level's entities, back when the level is loaded or given up
+	ICVar* s_pHostObjQuality = nullptr;
+	bool s_objQualityPending = false;
+	int s_ownObjQuality = -1;
+
+	void RestoreObjQuality()
+	{
+		s_objQualityPending = false;
+		if (s_ownObjQuality < 0)
+			return;
+		if (ICVar* pQuality = gEnv->pConsole->GetCVar("e_obj_quality"))
+			pQuality->Set(s_ownObjQuality);
+		s_ownObjQuality = -1;
+	}
+
+	void LoadEntitiesAsHost()
+	{
+		s_objQualityPending = false;
+		ICVar* pQuality = gEnv->pConsole->GetCVar("e_obj_quality");
+		const int host = s_pHostObjQuality ? s_pHostObjQuality->GetIVal() : -1;
+		if (!pQuality || host < 0 || pQuality->GetIVal() == host)
+			return;
+		s_ownObjQuality = pQuality->GetIVal();
+		pQuality->Set(host);
+		CryLogAlways("[CoopAI] the level's entities as the host's game has them (e_obj_quality %d, here %d)", host, s_ownObjQuality);
 	}
 
 	// diagnostics (coop_debug_flags 16): log every spawned entity
@@ -1058,6 +1098,8 @@ namespace
 			// own gamerules (their Init fails)
 			if (g_pGame && g_pGame->GetIGameFramework()->GetIGameRulesSystem()->HaveGameRules(params.pClass->GetName()))
 				return true;
+			if (s_objQualityPending && params.id != 0 && (params.nFlags & ENTITY_FLAG_UNREMOVABLE))
+				LoadEntitiesAsHost();
 			// during play on a coop level everything the server creates is a
 			// dynamic network object (a script creating an entity with a
 			// fixed id would otherwise be bound as a "static" object the
@@ -1378,6 +1420,40 @@ namespace
 	float s_dialogVoiceAt = -1000.0f;  // when a story dialog's line last played (server)
 	int s_dialogVoices = 0;           // playing now
 
+	// The story dialogs' lines on the co-op server: where each played for the
+	// host and whether it played to its end (the user's game of 2026-11-02:
+	// dialogs cut off, some never heard; CryAction's own dialog log needs a
+	// higher log verbosity)
+	struct SDialogLine { float at; int len; };
+	std::map<tSoundID, SDialogLine> s_dialogLines;
+
+	void LogDialogLine(ESoundSystemCallbackEvent event, ISound* pSound, const char* name, const Vec3& p)
+	{
+		const char* shortName = strrchr(name, '/') ? strrchr(name, '/') + 1 : name;
+		const float now = gEnv->pTimer->GetAsyncTime().GetSeconds();
+		if (event == SOUNDSYSTEM_EVENT_ON_START)
+		{
+			if (s_dialogLines.size() > 64)
+				s_dialogLines.clear();
+			SDialogLine line = { now, pSound->GetLengthMs() };
+			s_dialogLines[pSound->GetId()] = line;
+			IActor* pHost = g_pGame->GetIGameFramework()->GetClientActor();
+			if (pSound->GetFlags() & FLAG_SOUND_RELATIVE)
+				CryLogAlways("[CoopDialog] line %s starts at the host (head-relative)", shortName);
+			else
+				CryLogAlways("[CoopDialog] line %s starts %.0f m from the host", shortName, pHost ? p.GetDistance(pHost->GetEntity()->GetWorldPos()) : -1.0f);
+			return;
+		}
+		std::map<tSoundID, SDialogLine>::iterator it = s_dialogLines.find(pSound->GetId());
+		if (it == s_dialogLines.end())
+			return;
+		const int len = max(it->second.len, pSound->GetLengthMs());
+		const float played = now - it->second.at;
+		CryLogAlways("[CoopDialog] line %s ends after %.1f s of %.1f s%s", shortName, played, len / 1000.0f,
+			len > 0 && played * 1000.0f < len - 700 ? ": CUT OFF" : "");
+		s_dialogLines.erase(it);
+	}
+
 	// every voice sound (dialog lines, AI speech) that starts or stops
 	struct STraceVoice : public ISoundSystemEventListener
 	{
@@ -1393,6 +1469,11 @@ namespace
 			{
 				s_dialogVoiceAt = gEnv->pTimer->GetCurrTime();
 				s_dialogVoices = max(0, s_dialogVoices + (event == SOUNDSYSTEM_EVENT_ON_START ? 1 : -1));
+				// (the story's lines, not the soldiers' shouts - languages/dialog/ai_* -
+				// nor the suit's voice)
+				if (gEnv->bServer && gEnv->bMultiplayer && CoopAI::IsCoopSession() && !s_playingMirroredVoice && !CryStringUtils::stristr(name, "/dialog/ai_")
+					&& !CryStringUtils::stristr(name, "/suit/"))
+					LogDialogLine(event, pSound, name, p);
 			}
 			// the server repeats every voice sound on the clients: their AI has no
 			// AI system (no barks) and dialogs run in the server's scripts. The
@@ -1892,6 +1973,8 @@ void CoopAI::Init()
 			->SetFlags(VF_NOT_NET_SYNCED);
 		gEnv->pConsole->RegisterInt("coop_test_mirror_ride", 1, VF_NOT_NET_SYNCED, "Crysis Coop testing: 0 = the companion's copy of the car it rides in is not moved by the server's states from the start (only when it lags behind)");
 		gEnv->pConsole->RegisterInt("coop_test_sync_vehicle_hide", 1, 0, "Crysis Coop testing: 0 = a joining player is told only the vehicles hidden or shown otherwise than in the level file (as before 0.11.39; default 1: every vehicle)");
+		gEnv->pConsole->RegisterInt("coop_test_old_spawn", 0, VF_NOT_NET_SYNCED, "Crysis Coop testing (host): 1 = the host's first revive of a level with no spawn point puts him at the world's origin even when the level's start has put him somewhere (as before 2026-11-03)");
+		gEnv->pConsole->RegisterInt("coop_test_rebind_static", 0, VF_NOT_NET_SYNCED, "Crysis Coop testing (host): 1 = a load binds an armed vehicle made during play as a static object too (as before 2026-11-01): a joining game's stream breaks");
 		gEnv->pConsole->RegisterString("coop_debug_flow", "", 0, "Crysis Coop debugging: \"<graph entity> <node> <output port index or name>\" is activated on the server coop_debug_flow_time s after the game started");
 		gEnv->pConsole->RegisterFloat("coop_debug_flow_time", 20.0f, 0, "Crysis Coop debugging: see coop_debug_flow");
 		gEnv->pConsole->RegisterFloat("coop_debug_menu_at", 0.0f, 0, "Crysis Coop debugging: the host opens the in-game menu this many s after coop_debug_flow fired (0: never)");
@@ -1914,6 +1997,9 @@ void CoopAI::Init()
 	if (gEnv->pConsole && !s_pSPWorld)
 		s_pSPWorld = gEnv->pConsole->RegisterInt("coop_sp_world", 2, 0,
 			"Crysis Coop: 1 = server treats the running level as single player (story scripts, AI vehicles)");
+	if (gEnv->pConsole && !s_pHostObjQuality)
+		s_pHostObjQuality = gEnv->pConsole->RegisterInt("coop_obj_quality", -1, 0,
+			"Crysis Coop: the e_obj_quality the host's game loaded its level with; set by the host, reaches the clients as they connect");
 	if (gEnv->pConsole && !s_pKeepCat)
 		s_pKeepCat = gEnv->pConsole->RegisterInt("coop_debug_keep_dyn_cat", 0, 0,
 			"Crysis Coop debugging: category keeping dynamic aspects (1 actors 2 items 3 vehicles 4 other)");
@@ -2163,7 +2249,33 @@ namespace
 
 void CoopAI::OnLoadingStart(const char* levelName)
 {
+	// The time of day's speed stays out of the console variables the network
+	// keeps equal. A server's CryAction sets it to 0 each frame and KeepLevelTOD
+	// puts the level's back; where the engine lets the variable change (-devmode)
+	// each change is a reliable message to every client, and a channel's next
+	// step of a join waits for a moment with no such message on its way: on Tank,
+	// the first level whose clock runs at a high frame rate, 55-156 s a join
+	// against 21 s once the level stopped its clock (2026-11-01). The clients
+	// get the speed from eSync_TimeOfDay. On the server only: a client with this
+	// flag is disconnected by a host that does send it. (testing:
+	// COOP_TEST_TOD_NETSYNC=1 in the environment leaves it as it was)
+	if (gEnv->bServer && gEnv->pConsole && !getenv("COOP_TEST_TOD_NETSYNC"))
+	{
+		if (ICVar* pSpeed = gEnv->pConsole->GetCVar("e_time_of_day_speed"))
+			pSpeed->SetFlags(pSpeed->GetFlags() | VF_NOT_NET_SYNCED);
+	}
+	// the dialogs in the log ("[DIALOG] ... Playing new line", "... Aborting"):
+	// a dialog cut off or never heard shows why (the user's game of 2026-11-02;
+	// a co-op level only, single player as it was)
+	if (gEnv->bServer && gEnv->bMultiplayer && gEnv->pConsole && IsCoopLevel(levelName))
+		if (ICVar* pDialogLog = gEnv->pConsole->GetCVar("ds_LogLevel"))
+			if (pDialogLog->GetIVal() < 1)
+			{
+				pDialogLog->SetFlags(pDialogLog->GetFlags() | VF_NOT_NET_SYNCED);
+				pDialogLog->Set(1);
+			}
 	CoopHeap::Check("level start: before the mod");
+	RestoreObjQuality();
 	s_levelEntityIds.clear();
 	CoopProps::Reset();
 	OpenOriginalLevelPak(levelName);
@@ -2220,11 +2332,16 @@ void CoopAI::OnLoadingStart(const char* levelName)
 			gEnv->bMultiplayer = false;
 			s_clientSPLoad = true;
 			CryLogAlways("[CoopAI] coop_sp_world=1: client loads this level in single-player mode");
+			s_objQualityPending = true;
 		}
 		return;
 	}
 
 	s_coopServerLoading = IsCoopLevel(levelName);
+	CoopAgent::OnHostWorldChanged();
+	if (s_pHostObjQuality)
+		if (ICVar* pQuality = gEnv->pConsole->GetCVar("e_obj_quality"))
+			s_pHostObjQuality->Set(pQuality->GetIVal());
 
 	// AI equipment is queued in Lua while this is set (see EquipActor)
 	// with load-time item spawns bound as dynamic network objects (see the
@@ -2430,6 +2547,7 @@ void CoopAI::AfterFrameworkUpdate()
 
 void CoopAI::OnLoadingComplete()
 {
+	RestoreObjQuality();
 	CoopHeap::Check("the level loaded");
 	ResetHitchTimer();
 	TakeLevelTOD("level loaded");
@@ -2576,6 +2694,17 @@ void CoopAI::OnGameEnded()
 	if (DebugFlags() & 8)
 		DumpEntities("disconnected");
 	s_levelReady = false;
+	RestoreObjQuality();
+	// (a level load the network cut never completes: its flag stayed up, the next
+	// connect was "its level loads" from its first frame, and the change the join
+	// makes to a cvar then cut that connect too, cause=25, again and again: none of
+	// 18 such games in the test runs got back in, the user's game of 2026-11-01)
+	if (!gEnv->bServer)
+	{
+		s_inLoading = false;
+		s_coopLevelLoading = false;
+		s_loadHides.clear();
+	}
 	if (s_spWorldActive || s_clientSPLoad)
 	{
 		gEnv->bMultiplayer = true;
@@ -2746,6 +2875,7 @@ int CoopAI::ReleaseAIVoiceListeners()
 
 void CoopAI::OnGameLoaded(bool clientsKept)
 {
+	CoopAgent::OnHostWorldChanged();
 	TakeLevelTOD("save loaded");
 	CoopProps::OnGameLoaded();
 	// (a soldier the save brought back with a voice-chat listener)
@@ -2779,6 +2909,7 @@ void CoopAI::OnGameLoaded(bool clientsKept)
 	s_invSnapshots.clear();
 	// (the guns' turns received before it: the loaded vehicles have their own)
 	ResetTurretSync();
+	RefreshVehicleSkeletons();
 	CryLogAlways("[CoopAI] saved game loaded: dynamic network aspects switched off for %d AI actors", ai);
 	// The load replaces every vehicle's weapons. A friend who joins later
 	// never bound those vehicles then (the level's own objects, "static"):
@@ -2788,6 +2919,38 @@ void CoopAI::OnGameLoaded(bool clientsKept)
 	// mirror, UpdateVehicleMirror, moves them)
 	// (friends who stayed connected through the load have them: an unbind
 	// would take the vehicles away from them; the load kept the vehicles)
+	// (only the level's own: one made during play and in the save is a
+	// dynamic object that reaches a joining game by itself. Bound as static
+	// the joining game has nothing to match it: "Failed ReconfigureObject 1",
+	// the old build's tank for the companion in the user's checkpoint,
+	// 2026-11-01)
+	// (a vehicle made for a friend, CoopSpawnVehicleCopy: he gets a new one when
+	// he needs it. The saved one nobody sits in would stand there for good, its
+	// movement reaching no joining game - the mirror goes by the level's ids -
+	// and the new copy would have its name)
+	if (gEnv->bServer)
+	{
+		std::vector<EntityId> copies;
+		IVehicleIteratorPtr pVehicles = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
+		while (IVehicle* pVehicle = pVehicles->Next())
+		{
+			if (!strstr(pVehicle->GetEntity()->GetName(), "_coop_"))
+				continue;
+			bool empty = true;
+			for (TVehicleSeatId seat = 1; empty && seat <= (TVehicleSeatId)pVehicle->GetSeatCount(); ++seat)
+				if (IVehicleSeat* pSeat = pVehicle->GetSeatById(seat))
+					empty = !pSeat->GetPassenger(true);
+			if (empty)
+				copies.push_back(pVehicle->GetEntityId());
+		}
+		for (size_t i = 0; i < copies.size(); ++i)
+		{
+			CryLogAlways("[CoopAI] saved game loaded: %s, made during play, nobody in it: taken away", gEnv->pEntitySystem->GetEntity(copies[i])->GetName());
+			gEnv->pEntitySystem->RemoveEntity(copies[i]);
+		}
+	}
+	static ICVar* pTestStatic = gEnv->pConsole->GetCVar("coop_test_rebind_static");
+	const bool rebindAll = pTestStatic && pTestStatic->GetIVal() != 0;
 	if (gEnv->bServer && gEnv->bMultiplayer && !clientsKept)
 		if (INetContext* pNet = g_pGame->GetIGameFramework()->GetNetContext())
 		{
@@ -2796,7 +2959,7 @@ void CoopAI::OnGameLoaded(bool clientsKept)
 			while (IVehicle* pVehicle = pVehicles->Next())
 			{
 				const EntityId id = pVehicle->GetEntityId();
-				if (!pVehicle->GetWeaponCount() || !pNet->IsBound(id))
+				if (!pVehicle->GetWeaponCount() || !pNet->IsBound(id) || (!s_levelEntityIds.count(id) && !rebindAll))
 					continue;
 				pNet->UnbindObject(id);
 				pNet->BindObject(id, eEA_Script | eEA_Physics | eEA_GameServerStatic | eEA_GameClientDynamic, true);
@@ -3609,6 +3772,7 @@ void CoopAI::Update(float frameTime)
 	UpdateCutscenePresentation();
 	UpdateUsableSync(frameTime);
 	UpdatePlayerSeats(frameTime);
+	UpdateSkeletonRefresh();
 	if (gEnv->bServer && gEnv->bMultiplayer && s_levelReady)
 		UpdatePlayerMovers();
 	UpdateDebugExplosions(frameTime);
@@ -3864,6 +4028,15 @@ namespace
 	{
 		s_loadoutGiven.clear();
 	}
+}
+
+void CoopAI::LoadoutGiven(EntityId actor, const char* what)
+{
+	s_loadoutGiven[actor].insert(what);
+}
+
+namespace
+{
 
 	void UpdateLoadoutCatchup(float frameTime)
 	{
@@ -5076,6 +5249,24 @@ namespace
 				}
 				else
 					s += "; no ai";
+				// how CryAction updates it: seen by the host's camera, close
+				// (inside the host's PlayerProximityTrigger), or neither; and
+				// what the joined players' wake-up did to it
+				if (IGameObject* pGO = g_pGame->GetIGameFramework()->GetGameObject(pE->GetId()))
+				{
+					int inBox = -1;
+					if (IEntity* pTrigger = s_hostProximityTrigger ? gEnv->pEntitySystem->GetEntity(s_hostProximityTrigger) : 0)
+						if (IEntityTriggerProxy* pTP = static_cast<IEntityTriggerProxy*>(pTrigger->GetProxy(ENTITY_PROXY_TRIGGER)))
+						{
+							AABB box;
+							pTP->GetTriggerBounds(box);
+							inBox = box.IsContainPoint(p) ? 1 : 0;
+						}
+					std::map<EntityId, int>::const_iterator woken = s_awakeMode.find(pE->GetId());
+					s += string().Format("; go update=%d visible=%d distant=%d in-host-box=%d forwarded=%d woken=%x animated=%d", (int)pGO->ShouldUpdate(),
+						(int)pGO->IsProbablyVisible(), (int)pGO->IsProbablyDistant(), inBox, (int)s_proximityForwarded.count(pE->GetId()),
+						woken != s_awakeMode.end() ? woken->second : 0, (int)s_alwaysAnimated.count(pE->GetId()));
+				}
 				const char* behaviour = TraceBehaviour(pE);
 				if (behaviour && *behaviour)
 					s += string().Format(" behaviour=%s", behaviour);
@@ -5495,6 +5686,72 @@ namespace
 			s_turretTx[i].at = -100.0f;
 	}
 
+	// The drawn turrets after a load. A load into the running level (the same
+	// level: single player's quick load, the co-op Continue and "previous
+	// checkpoint") writes the saved turns into the vehicles' gun parts, and
+	// those reach the vehicle's skeleton - what is drawn - only in a skeleton
+	// update the vehicle asks for; the load's own skeleton data cancels that
+	// request. The tank's turret and gun were drawn turned aside as before the
+	// load, while the game had them straight (the user's game of 2026-11-02).
+	// For the frames after a load every vehicle's skeleton is updated.
+	// (testing: COOP_TEST_NO_SKELREFRESH=1 in the environment leaves them)
+	// A parked vehicle sleeps: its own update, woken by the load's turn, clears
+	// the request in the next frame before its skeleton is drawn, and stops.
+	// So each vehicle is woken (NeedsUpdate) and its skeleton asked for, for a
+	// few frames, and the request is taken back after (CryAction clears it
+	// after a turn of its own; one left on would be in every later save).
+	int s_skelRefreshFrames = 0;
+	const int SKEL_REFRESH_FRAMES = 15;
+
+	void RefreshVehicleSkeletons()
+	{
+		if (!getenv("COOP_TEST_NO_SKELREFRESH"))
+			s_skelRefreshFrames = SKEL_REFRESH_FRAMES + 1;
+	}
+
+	void UpdateSkeletonRefresh()
+	{
+		if (s_skelRefreshFrames <= 0 || !g_pGame)
+			return;
+		--s_skelRefreshFrames;
+		const bool last = s_skelRefreshFrames == 0;
+		int n = 0;
+		IVehicleIteratorPtr pVehicles = g_pGame->GetIGameFramework()->GetIVehicleSystem()->CreateVehicleIterator();
+		while (IVehicle* pVehicle = pVehicles->Next())
+		{
+			IEntity* pEntity = pVehicle->GetEntity();
+			if (!last)
+				pVehicle->NeedsUpdate();
+			for (int slot = 0, slots = pEntity->GetSlotCount(); slot < slots; ++slot)
+				if (ICharacterInstance* pCharacter = pEntity->GetCharacter(slot))
+					if (ISkeletonPose* pPose = pCharacter->GetISkeletonPose())
+					{
+						pPose->SetForceSkeletonUpdate(last ? 0 : 1);
+						++n;
+					}
+		}
+		if (last)
+			CryLogAlways("[CoopAI] after the load the vehicles' skeletons were updated for %d frames (%d characters): their guns drawn as loaded", SKEL_REFRESH_FRAMES, n);
+	}
+
+	// the joint of the vehicle's skeleton a part turns (by the part's name), as drawn
+	bool DrawnJoint(IVehicle* pVehicle, IVehiclePart* pPart, float& yaw, float& pitch)
+	{
+		IEntity* pEntity = pVehicle->GetEntity();
+		for (int slot = 0, slots = pEntity->GetSlotCount(); slot < slots; ++slot)
+		{
+			ICharacterInstance* pCharacter = pEntity->GetCharacter(slot);
+			ISkeletonPose* pPose = pCharacter ? pCharacter->GetISkeletonPose() : 0;
+			const int16 joint = pPose ? pPose->GetJointIDByName(pPart->GetName().c_str()) : -1;
+			if (joint >= 0)
+			{
+				PartAngles(Matrix34(pPose->GetRelJointByID(joint)), yaw, pitch);
+				return true;
+			}
+		}
+		return false;
+	}
+
 	void ApplyTurret(IVehicle* pVehicle, int part, const Quat& rot)
 	{
 		static ICVar* pMode = gEnv->pConsole->GetCVar("coop_turret_apply");
@@ -5635,24 +5892,90 @@ namespace
 			CryLogAlways("[CoopTest] coop_test_parts: no such vehicle here");
 			return;
 		}
+		// coop_test_parts <vehicle> turn <part> <yaw>: the part turned so far from
+		// its base, as a gun's turn received from a player (ApplyTurret)
+		if (pArgs->GetArgCount() > 4 && !stricmp(pArgs->GetArg(2), "turn"))
+		{
+			for (int i = 0, n = pVehicle->GetPartCount(); i < n; ++i)
+			{
+				IVehiclePart* pPart = pVehicle->GetPart((unsigned int)i);
+				if (!pPart || stricmp(pPart->GetName().c_str(), pArgs->GetArg(3)))
+					continue;
+				Matrix34 tm = pPart->GetLocalBaseTM();
+				const Vec3 t = tm.GetTranslation();
+				tm = Matrix34(Matrix33::CreateRotationZ(DEG2RAD((float)atof(pArgs->GetArg(4)))));
+				tm.SetTranslation(t);
+				pPart->SetLocalBaseTM(tm);
+				CryLogAlways("[CoopTest] part %s of %s turned to yaw %s", pArgs->GetArg(3), pArgs->GetArg(1), pArgs->GetArg(4));
+				return;
+			}
+			CryLogAlways("[CoopTest] coop_test_parts: %s has no part %s", pArgs->GetArg(1), pArgs->GetArg(3));
+			return;
+		}
 		for (int i = 0, n = pVehicle->GetPartCount(); i < n; ++i)
 		{
 			IVehiclePart* pPart = pVehicle->GetPart((unsigned int)i);
 			if (!pPart)
 				continue;
 			const bool joint = pPart->GetType() == IVehiclePart::eVPT_AnimatedJoint;
-			float yaw = 0.0f, pitch = 0.0f, baseYaw = 0.0f, basePitch = 0.0f, worldYaw = 0.0f, worldPitch = 0.0f;
+			float yaw = 0.0f, pitch = 0.0f, baseYaw = 0.0f, basePitch = 0.0f, worldYaw = 0.0f, worldPitch = 0.0f, drawnYaw = 0.0f, drawnPitch = 0.0f;
 			PartAngles(pPart->GetLocalTM(true), yaw, pitch);
 			PartAngles(pPart->GetLocalBaseTM(), baseYaw, basePitch);
 			PartAngles(pPart->GetWorldTM(), worldYaw, worldPitch);
+			const bool drawn = joint && DrawnJoint(pVehicle, pPart, drawnYaw, drawnPitch);
 			const Vec3 t = pPart->GetLocalTM(true).GetTranslation();
 			IVehiclePart* pParent = pPart->GetParent();
-			CryLogAlways("[CoopTest] part %d %s: type %d, parent %s, yawSpeed %.0f, pitchSpeed %.0f, worldSpace %.0f, local yaw %.1f pitch %.1f, base yaw %.1f pitch %.1f, world yaw %.1f pitch %.1f, at (%.2f %.2f %.2f)%s",
+			CryLogAlways("[CoopTest] part %d %s: type %d, parent %s, yawSpeed %.0f, pitchSpeed %.0f, worldSpace %.0f, local yaw %.1f pitch %.1f, base yaw %.1f pitch %.1f, world yaw %.1f pitch %.1f, drawn %s yaw %.1f pitch %.1f, at (%.2f %.2f %.2f)%s",
 				i, pPart->GetName().c_str(), pPart->GetType(), pParent ? pParent->GetName().c_str() : "-",
 				joint ? *(const float*)((const char*)pPart + 0x88) : 0.0f, joint ? *(const float*)((const char*)pPart + 0x98) : 0.0f,
-				joint ? *(const float*)((const char*)pPart + 0xB0) : 0.0f, yaw, pitch, baseYaw, basePitch, worldYaw, worldPitch, t.x, t.y, t.z,
+				joint ? *(const float*)((const char*)pPart + 0xB0) : 0.0f, yaw, pitch, baseYaw, basePitch, worldYaw, worldPitch,
+				drawn ? "joint" : "(no joint)", drawnYaw, drawnPitch, t.x, t.y, t.z,
 				TurretPart(pPart) ? " (a gun's part)" : "");
 		}
+	}
+
+	// coop_test_dialogs: the story dialogs of the level's graphs (Dialog:PlayDialog)
+	// and who speaks them now, as many as speak alike (server)
+	void CmdTestDialogs(IConsoleCmdArgs* pArgs)
+	{
+		int nodes = 0;
+		std::map<string, int> speakers;
+		IEntityItPtr pIt = gEnv->pEntitySystem->GetEntityIterator();
+		pIt->MoveFirst();
+		while (IEntity* pEntity = pIt->Next())
+		{
+			IEntityFlowGraphProxy* pProxy = static_cast<IEntityFlowGraphProxy*>(pEntity->GetProxy(ENTITY_PROXY_FLOWGRAPH));
+			IFlowGraph* pGraph = pProxy ? pProxy->GetFlowGraph() : 0;
+			if (!pGraph)
+				continue;
+			IFlowNodeIteratorPtr pNodes = pGraph->CreateNodeIterator();
+			TFlowNodeId id;
+			while (IFlowNodeData* pData = pNodes->Next(id))
+			{
+				const char* type = pGraph->GetNodeTypeName(id);
+				if (!type || stricmp(type, "Dialog:PlayDialog"))
+					continue;
+				SFlowNodeConfig config;
+				pData->GetNode()->GetConfiguration(config);
+				string who;
+				for (int port = 0; config.pInputPorts && config.pInputPorts[port].name; ++port)
+				{
+					if (strnicmp(config.pInputPorts[port].name, "Actor", 5))
+						continue;
+					const TFlowInputData* pValue = pGraph->GetInputValue(id, (TFlowPortId)port);
+					EntityId actor = 0;
+					IEntity* pActor = pValue && pValue->GetValueWithConversion(actor) && actor ? gEnv->pEntitySystem->GetEntity(actor) : 0;
+					if (pActor)
+						who += string(who.empty() ? "" : ",") + pActor->GetName();
+				}
+				++nodes;
+				++speakers[who.empty() ? string("-") : who];
+			}
+		}
+		string text;
+		for (std::map<string, int>::const_iterator it = speakers.begin(); it != speakers.end(); ++it)
+			text += string().Format(" %s %d;", it->first.c_str(), it->second);
+		CryLogAlways("[CoopTest] dialogs: %d, spoken by:%s", nodes, text.c_str());
 	}
 
 	void CaptureHideBase()
@@ -6252,7 +6575,23 @@ namespace
 	enum { eAIState_Hostile = 4, eAIState_Enabled = 8 };
 	std::map<EntityId, std::pair<string, int> > s_aiStateSent; // server
 	std::map<EntityId, int> s_aiStateMirror; // client
+	std::map<string, int> s_aiStateByName;   // client: the last state for a name (one not here yet, a twin)
 	float s_aiStateTimer = 0.0f;
+
+	// testing: env COOP_TEST_OLD_NAMES=1 = the first entity of a name for what
+	// the server names, dead or alive (as before 2026-11-03)
+	bool OldNames()
+	{
+		static const bool s_old = getenv("COOP_TEST_OLD_NAMES") != 0;
+		return s_old;
+	}
+
+	// an actor here alive (1), dead (0), not an actor (-1)
+	int AliveHere(IEntity* pEntity)
+	{
+		IActor* pActor = pEntity ? g_pGame->GetIGameFramework()->GetIActorSystem()->GetActor(pEntity->GetId()) : 0;
+		return pActor ? (pActor->GetHealth() > 0 ? 1 : 0) : -1;
+	}
 
 	// the HUD progress bar a level's scripts show (data downloads...) is
 	// repeated on the clients as it shows on the host
@@ -6521,7 +6860,16 @@ namespace
 				continue;
 			IVehicle* pLinked = pActor->GetLinkedVehicle();
 			IVehicleSeat* pCurrent = pLinked ? pLinked->GetSeatForPassenger(pActor->GetEntityId()) : 0;
-			const bool ok = pWanted ? (pLinked == pWanted && pCurrent && (int)pCurrent->GetSeatId() == want.seat) : !pLinked;
+			// (a seat that holds him with no link to its vehicle: he is in it
+			// for nobody here - see CActor::NetReviveInVehicle)
+			IVehicleSeat* pHeldBy = 0;
+			if (!pLinked && !getenv("COOP_TEST_OLD_REVIVE"))
+			{
+				IVehicleIteratorPtr pVehicles = pFramework->GetIVehicleSystem()->CreateVehicleIterator();
+				while (IVehicle* pVehicle = pHeldBy ? 0 : pVehicles->Next())
+					pHeldBy = pVehicle->GetSeatForPassenger(pActor->GetEntityId());
+			}
+			const bool ok = pWanted ? (pLinked == pWanted && pCurrent && (int)pCurrent->GetSeatId() == want.seat) : (!pLinked && !pHeldBy);
 			if (ok)
 			{
 				want.badSince = -1.0f;
@@ -6533,20 +6881,35 @@ namespace
 			if (now - want.badSince < 1.0f || now - want.since < 1.0f || now - want.repaired < 2.0f)
 				continue;
 			want.repaired = now;
-			CoopAI::Trace("SEAT< repair %s: here %s seat %s, server %s seat %d", it->first.c_str(), pLinked ? pLinked->GetEntity()->GetName() : "-",
-				pCurrent ? pCurrent->GetSeatName() : "-", want.vehicle.empty() ? "-" : want.vehicle.c_str(), want.seat);
+			CryLogAlways("[CoopVeh] %s here in %s seat %s%s, the server has him in %s seat %d: put as the server has him", it->first.c_str(), pLinked ? pLinked->GetEntity()->GetName() : "-",
+				pCurrent ? pCurrent->GetSeatName() : "-", pHeldBy ? string().Format(" (seat %s holds him with no link)", pHeldBy->GetSeatName()).c_str() : "",
+				want.vehicle.empty() ? "-" : want.vehicle.c_str(), want.seat);
 			IVehicleSeat* pSeat = pWanted ? pWanted->GetSeatById((TVehicleSeatId)want.seat) : 0;
 			if (pCurrent && pCurrent != pSeat)
 				pCurrent->Exit(false, true);
 			else if (pLinked && !pCurrent)
 				pActor->LinkToVehicle(0);
+			else if (pHeldBy && pHeldBy != pSeat)
+			{
+				CoopAI::Trace("SEAT< %s: seat %s held him with no link: let go", it->first.c_str(), pHeldBy->GetSeatName());
+				pHeldBy->Exit(false, true);
+			}
 			if (pSeat)
 			{
 				// whoever the seat still holds here (a dead soldier) goes first
 				if (pSeat->GetPassenger() && pSeat->GetPassenger() != pActor->GetEntityId())
 					pSeat->Exit(false, true);
+				// (the seat holds him with no link to its vehicle: its Enter
+				// refuses him while it holds him; let go, then in again, seated)
+				if (pSeat->GetPassenger() == pActor->GetEntityId() && pActor->GetLinkedVehicle() != pWanted && !getenv("COOP_TEST_OLD_REVIVE"))
+				{
+					CryLogAlways("[CoopVeh] %s: seat %s of %s held him with no link to it: seated again", it->first.c_str(), pSeat->GetSeatName(), want.vehicle.c_str());
+					pSeat->Exit(false, true);
+				}
 				const bool entered = pSeat->GetPassenger() == pActor->GetEntityId() || pSeat->Enter(pActor->GetEntityId(), false);
-				CoopAI::Trace("SEAT< %s into %s seat %s: %s", it->first.c_str(), want.vehicle.c_str(), pSeat->GetSeatName(), entered ? "in" : "failed");
+				if (!entered || pActor->GetLinkedVehicle() != pWanted)
+					CryLogAlways("[CoopVeh] %s into %s seat %s here: %s (the seat holds %d, linked to %s)", it->first.c_str(), want.vehicle.c_str(), pSeat->GetSeatName(),
+						entered ? "in, but no link" : "refused", (int)pSeat->GetPassenger(), pActor->GetLinkedVehicle() ? pActor->GetLinkedVehicle()->GetEntity()->GetName() : "-");
 			}
 		}
 	}
@@ -6577,6 +6940,7 @@ namespace
 		s_seqServer.clear();
 		s_aiStateSent.clear();
 		s_aiStateMirror.clear();
+		s_aiStateByName.clear();
 		s_progress.visible = false;
 	}
 
@@ -7667,7 +8031,7 @@ namespace
 		for (std::map<EntityId, std::pair<string, bool> >::iterator it = s_hideState.begin(); it != s_hideState.end(); ++it)
 			if (IEntity* pEntity = gEnv->pEntitySystem->GetEntity(it->first))
 			{
-				pRules->CoopSendSync(eSync_Hide, pEntity->IsHidden() ? 1 : 0, it->first, pEntity->GetName(), "", 0, 0.0f, channelId);
+				pRules->CoopSendSync(eSync_Hide, pEntity->IsHidden() ? 1 : 0, it->first, pEntity->GetName(), "", AliveHere(pEntity) + 1, 0.0f, channelId);
 				hideSent.insert(it->first);
 				++hides;
 			}
@@ -7676,7 +8040,7 @@ namespace
 			if (IEntity* pEntity = gEnv->pEntitySystem->GetEntity(it->first))
 				if (pEntity->IsHidden() != it->second)
 				{
-					pRules->CoopSendSync(eSync_Hide, pEntity->IsHidden() ? 1 : 0, it->first, pEntity->GetName(), "", 0, 0.0f, channelId);
+					pRules->CoopSendSync(eSync_Hide, pEntity->IsHidden() ? 1 : 0, it->first, pEntity->GetName(), "", AliveHere(pEntity) + 1, 0.0f, channelId);
 					hideSent.insert(it->first);
 					++loaded;
 				}
@@ -7701,8 +8065,21 @@ namespace
 				++vehicles;
 			}
 		}
-		for (std::map<EntityId, std::pair<string, int> >::iterator it = s_aiStateSent.begin(); it != s_aiStateSent.end(); ++it)
-			pRules->CoopSendSync(eSync_AIState, it->second.second, it->first, it->second.first.c_str(), "", 0, 0.0f, channelId);
+		for (std::map<EntityId, std::pair<string, int> >::iterator it = s_aiStateSent.begin(); it != s_aiStateSent.end(); )
+		{
+			// (a soldier gone since - a respawn a load took away - has no state to
+			// send: on the client his name would give it to a living namesake;
+			// a dead one's neither, the review)
+			IEntity* pEntity = gEnv->pEntitySystem->GetEntity(it->first);
+			if (!pEntity && !OldNames())
+			{
+				s_aiStateSent.erase(it++);
+				continue;
+			}
+			if (OldNames() || AliveHere(pEntity) == 1)
+				pRules->CoopSendSync(eSync_AIState, it->second.second, it->first, it->second.first.c_str(), "", 0, 0.0f, channelId);
+			++it;
+		}
 		if (IActor* pHost = g_pGame->GetIGameFramework()->GetClientActor())
 			pRules->CoopSendSync(eSync_HostPlayer, 0, pHost->GetEntityId(), pHost->GetEntity()->GetName(), "", 0, 0.0f, channelId);
 		for (std::map<EntityId, std::pair<string, int> >::iterator it = s_playerSeatSent.begin(); it != s_playerSeatSent.end(); ++it)
@@ -7814,13 +8191,86 @@ bool CoopAI::GetMirroredAI(EntityId id, bool& hostile, int& alertness, bool* pEn
 	if (gEnv->bServer || s_aiStateMirror.empty())
 		return false;
 	std::map<EntityId, int>::const_iterator it = s_aiStateMirror.find(id);
-	if (it == s_aiStateMirror.end())
-		return false;
-	hostile = (it->second & eAIState_Hostile) != 0;
-	alertness = it->second & 3;
+	int state = 0;
+	if (it != s_aiStateMirror.end())
+		state = it->second;
+	else
+	{
+		// (none for his id: a living one by his name - a respawn under a dead
+		// one's name, the state given to the body or come before him; the user's
+		// game of 2026-11-03: the companion never fought them)
+		IEntity* pEntity = OldNames() ? 0 : gEnv->pEntitySystem->GetEntity(id);
+		std::map<string, int>::const_iterator byName = pEntity ? s_aiStateByName.find(pEntity->GetName()) : s_aiStateByName.end();
+		if (byName == s_aiStateByName.end() || AliveHere(pEntity) != 1)
+			return false;
+		state = byName->second;
+	}
+	hostile = (state & eAIState_Hostile) != 0;
+	alertness = state & 3;
 	if (pEnabled)
-		*pEnabled = (it->second & eAIState_Enabled) != 0;
+		*pEnabled = (state & eAIState_Enabled) != 0;
 	return true;
+}
+
+int CoopAI::MirroredAIHow(EntityId id)
+{
+	if (s_aiStateMirror.count(id))
+		return 0;
+	bool hostile = false;
+	int alertness = 0;
+	return GetMirroredAI(id, hostile, alertness) ? 1 : 2;
+}
+
+IEntity* CoopAI::MirrorEntity(EntityId id, const char* name, int alive)
+{
+	IEntity* pEntity = id ? gEnv->pEntitySystem->GetEntity(id) : 0;
+	const bool named = name && name[0];
+	if (OldNames())
+	{
+		if (named && (!pEntity || strcmp(pEntity->GetName(), name)))
+			pEntity = gEnv->pEntitySystem->FindEntityByName(name);
+		return pEntity;
+	}
+	// (the id: the level's own entities alike here; a spawned one has another
+	// id here, and a respawn takes a dead one's name: the one of that name as
+	// the server's is, living or dead)
+	if (pEntity && named && strcmp(pEntity->GetName(), name))
+		pEntity = 0;
+	if (pEntity && (alive < 0 || AliveHere(pEntity) < 0 || AliveHere(pEntity) == alive))
+		return pEntity;
+	// (not an actor on the server: by the name as ever)
+	if (!named)
+		return pEntity;
+	if (alive < 0)
+		return pEntity ? pEntity : gEnv->pEntitySystem->FindEntityByName(name);
+	IEntity* pFirst = 0;
+	IEntity* pMatch = 0;
+	int twins = 0;
+	IEntityItPtr pIt = gEnv->pEntitySystem->GetEntityIterator();
+	pIt->MoveFirst();
+	while (IEntity* pOther = pIt->Next())
+	{
+		if (strcmp(pOther->GetName(), name))
+			continue;
+		++twins;
+		if (!pFirst)
+			pFirst = pOther;
+		if (!pMatch && alive >= 0 && AliveHere(pOther) == alive)
+			pMatch = pOther;
+	}
+	IEntity* pChosen = pMatch ? pMatch : pEntity ? pEntity : gEnv->pEntitySystem->FindEntityByName(name);
+	if (twins > 1 && pMatch && pChosen != gEnv->pEntitySystem->FindEntityByName(name))
+	{
+		static std::map<string, EntityId> s_told;
+		EntityId& told = s_told[name];
+		if (told != (pChosen ? pChosen->GetId() : 0))
+		{
+			told = pChosen ? pChosen->GetId() : 0;
+			CryLogAlways("[CoopAI] %d entities named %s here: the %s one (%u) for the server's %u", twins, name, alive == 1 ? "living" : alive == 0 ? "dead" : "first",
+				pChosen ? pChosen->GetId() : 0, id);
+		}
+	}
+	return pChosen;
 }
 
 namespace
@@ -7847,7 +8297,8 @@ namespace
 		{
 			CActor* pActor = static_cast<CActor*>(g_pGame->GetIGameFramework()->GetIActorSystem()->GetActor(it->first));
 			IPhysicalEntity* pPhys = pActor ? pActor->GetEntity()->GetPhysics() : 0;
-			if (!pActor || !pPhys || pActor->GetHealth() <= 0 || pActor->GetLinkedVehicle() || now - it->second > 15.0f)
+			// (hidden: a story soldier who gave his seat up to the companion)
+			if (!pActor || !pPhys || pActor->GetHealth() <= 0 || pActor->GetLinkedVehicle() || pActor->GetEntity()->IsHidden() || now - it->second > 15.0f)
 			{
 				s_vehicleExits.erase(it++);
 				continue;
@@ -7990,20 +8441,35 @@ void CoopAI::OnPlayerExitedVehicle(EntityId playerId, EntityId vehicleId)
 	s_playerExits.push_back(e);
 }
 
-bool CoopAI::IsVehicleCrewHostile(IVehicle* pVehicle)
+bool CoopAI::IsVehicleCrewHostile(IVehicle* pVehicle, EntityId userId)
 {
-	if (!pVehicle || gEnv->bServer || !IsCoopSession())
+	if (!pVehicle || !IsCoopSession())
 		return false;
 	IActorSystem* pActors = g_pGame->GetIGameFramework()->GetIActorSystem();
+	// (the server too: the vehicle's own check let the host into camp_apc's
+	// back seat with its enemy driver in it, the user's game of 2026-11-03.
+	// There by the AI objects - the one using it against each one inside -
+	// on a client by the server's AI state mirrored)
+	IActor* pUser = userId ? pActors->GetActor(userId) : 0;
+	IAIObject* pUserAI = pUser ? pUser->GetEntity()->GetAI() : 0;
 	IActor* pEnemy = 0;
 	for (TVehicleSeatId seatId = 1; seatId <= (TVehicleSeatId)pVehicle->GetSeatCount() && !pEnemy; ++seatId)
 	{
 		IVehicleSeat* pSeat = pVehicle->GetSeatById(seatId);
 		IActor* pPassenger = pSeat ? pActors->GetActor(pSeat->GetPassenger()) : 0;
+		if (!pPassenger || pPassenger->IsPlayer() || pPassenger->GetHealth() <= 0)
+			continue;
 		bool hostile = false;
 		int alertness = 0;
-		if (pPassenger && !pPassenger->IsPlayer() && pPassenger->GetHealth() > 0
-			&& GetMirroredAI(pPassenger->GetEntityId(), hostile, alertness) && hostile)
+		if (gEnv->bServer)
+		{
+			IAIObject* pAI = pPassenger->GetEntity()->GetAI();
+			if (pAI && pUserAI)
+				hostile = pAI->IsHostile(pUserAI, false);
+		}
+		else if (!GetMirroredAI(pPassenger->GetEntityId(), hostile, alertness))
+			hostile = false;
+		if (hostile)
 			pEnemy = pPassenger;
 	}
 	static EntityId s_lastVehicle = 0, s_lastEnemy = 0;
@@ -8051,7 +8517,7 @@ void CoopAI::OnEntityHidden(IEntity* pEntity, bool hidden)
 	if (!gEnv->bMultiplayer)
 		return;
 	if (CGameRules* pRules = g_pGame->GetGameRules())
-		pRules->CoopSendSync(eSync_Hide, hidden ? 1 : 0, pEntity->GetId(), pEntity->GetName(), "", 0, 0.0f, 0);
+		pRules->CoopSendSync(eSync_Hide, hidden ? 1 : 0, pEntity->GetId(), pEntity->GetName(), "", AliveHere(pEntity) + 1, 0.0f, 0);
 }
 
 void CoopAI::OnRadarOp(int op, EntityId id, int type, float f, const char* text)
@@ -8381,6 +8847,7 @@ void CoopAI::OnSyncMirror(int kind, int op, uint32 entity, const char* name, con
 			want.badSince = -1.0f;
 			want.repaired = -100.0f;
 			Trace("SEAT< %s in %s seat %d", name, want.vehicle.empty() ? "-" : want.vehicle.c_str(), op);
+			CryLogAlways("[CoopVeh] the server has %s in %s seat %d", name, want.vehicle.empty() ? "no vehicle" : want.vehicle.c_str(), op);
 		}
 		return;
 	}
@@ -8479,9 +8946,10 @@ void CoopAI::OnSyncMirror(int kind, int op, uint32 entity, const char* name, con
 	}
 	if (kind == eSync_AIState && !gEnv->bServer)
 	{
-		IEntity* pEntity = entity ? gEnv->pEntitySystem->GetEntity(entity) : 0;
-		if (name && name[0] && (!pEntity || strcmp(pEntity->GetName(), name)))
-			pEntity = gEnv->pEntitySystem->FindEntityByName(name);
+		// (the server sends the living ones' states)
+		IEntity* pEntity = MirrorEntity(entity, name, 1);
+		if (name && name[0])
+			s_aiStateByName[name] = op;
 		if (!pEntity)
 		{
 			Trace("AISTATE< %s: not found", name ? name : "");
@@ -8514,9 +8982,8 @@ void CoopAI::OnSyncMirror(int kind, int op, uint32 entity, const char* name, con
 	}
 	if (kind == eSync_Hide && !gEnv->bServer)
 	{
-		IEntity* pEntity = entity ? gEnv->pEntitySystem->GetEntity(entity) : 0;
-		if (name && name[0] && (!pEntity || strcmp(pEntity->GetName(), name)))
-			pEntity = gEnv->pEntitySystem->FindEntityByName(name);
+		// (type: the server's an actor alive 2, dead 1)
+		IEntity* pEntity = MirrorEntity(entity, name, type == 2 ? 1 : type == 1 ? 0 : -1);
 		if (!pEntity)
 			return;
 		s_serverHidden[pEntity->GetId()] = op != 0;

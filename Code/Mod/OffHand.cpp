@@ -49,6 +49,19 @@ History:
 // (Crysis Coop: CanPerformPickUp is asked for the use key's press)
 static bool s_coopUseKeyPickUp = false;
 
+// (Crysis Coop: see TCoopItemRef in OffHand.h)
+bool CoopItemGone(const IItem* pItem, EntityId id)
+{
+	static const bool s_old = getenv("COOP_TEST_OLD_OFFHAND") != 0;
+	if (s_old || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
+		return false;
+	const IItem* pNow = id ? gEnv->pGame->GetIGameFramework()->GetIItemSystem()->GetItem(id) : 0;
+	if (pNow == pItem)
+		return false;
+	CryLogAlways("[Coop] the main hand's item %u is gone (removed while the left hand was busy): none in that hand now", (unsigned)id);
+	return true;
+}
+
 #define ITEM_NO_EXCHANGE			0
 #define ITEM_CAN_PICKUP				1
 #define ITEM_CAN_EXCHANGE			2
@@ -142,7 +155,7 @@ namespace
 
 	private:
 		COffHand *pOffHand;
-		CItem    *pMainHand;
+		TCoopItemRef<CItem> pMainHand;   // (Crysis Coop: kept with its id, see TCoopItemRef)
 	};
 }
 
@@ -1649,7 +1662,7 @@ void COffHand::StartSwitchGrenade(bool xi_switch, bool fakeSwitch)
 
 		if(m_mainHandWeapon && m_mainHandWeapon->GetEntity()->GetClass()==CItem::sFistsClass)
 		{
-			CFists* pFists = static_cast<CFists*>(m_mainHandWeapon);
+			CFists* pFists = static_cast<CFists*>(m_mainHandWeapon.Get());
 			pFists->RequestAnimState(CFists::eFAS_FIGHT);
 		}
 
@@ -1820,7 +1833,7 @@ void COffHand::PerformThrow(int activationMode, EntityId throwableId, int oldFMI
 			{
 				if(m_mainHandWeapon && m_mainHandWeapon->GetEntity()->GetClass()==CItem::sFistsClass)
 				{
-					CFists* pFists = static_cast<CFists*>(m_mainHandWeapon);
+					CFists* pFists = static_cast<CFists*>(m_mainHandWeapon.Get());
 					pFists->RequestAnimState(CFists::eFAS_FIGHT);
 				}
 			}
@@ -2603,10 +2616,24 @@ void COffHand::StartPickUpItem()
 		}
 	}
 
+	// testing (coop_test_offhand_lose 1, on a client): the hand stays out 1.5 s
+	// more, time for the server to remove the main hand's item meanwhile (the
+	// test has the host do it as it reads the line; a client's own removal of
+	// a networked item is refused)
+	static ICVar* pLose = gEnv->pConsole->GetCVar("coop_test_offhand_lose");
+	const bool loseTest = pLose && pLose->GetIVal() && !gEnv->bServer && CoopAI::IsCoopSession();
 	PlayAction(g_pItemStrings->pickup_weapon_left,0,false,eIPAF_Default|eIPAF_RepeatLastFrame);
-	GetScheduler()->TimerAction(GetCurrentAnimationTime(eIGS_FirstPerson)+100, CSchedulerAction<FinishOffHandAction>::Create(FinishOffHandAction(eOHA_PICK_ITEM,this)), false);
+	GetScheduler()->TimerAction(GetCurrentAnimationTime(eIGS_FirstPerson)+100+(loseTest ? 1500 : 0), CSchedulerAction<FinishOffHandAction>::Create(FinishOffHandAction(eOHA_PICK_ITEM,this)), false);
 	RequireUpdate(eIUS_General);
 	m_startPickUp = true;
+	if (loseTest)
+	{
+		pLose->Set(0);
+		CItem* pMain = m_mainHand;
+		CryLogAlways("[CoopTest] the left hand reaches for %s: the main hand holds %s (%u), the hand back in %u ms",
+			pPreHeldEntity->GetName(), pMain ? pMain->GetEntity()->GetClass()->GetName() : "none", pMain ? (unsigned)pMain->GetEntityId() : 0u,
+			GetCurrentAnimationTime(eIGS_FirstPerson) + 1600);
+	}
 }
 
 //=========================================================================================================
@@ -2702,6 +2729,16 @@ void COffHand::CoopWatchStuck(float frameTime)
 //=========================================================================================================
 void COffHand::EndPickUpItem()
 {
+	// (Crysis Coop: its player gone meanwhile - a client's game ending removes
+	// him before this hand's timer: nothing to give the item to)
+	if (!GetOwnerActor())
+	{
+		m_currentState = eOHS_INIT_STATE;
+		m_mainHand = m_mainHandWeapon = NULL;
+		m_heldEntityId = m_preHeldEntityId = 0;
+		m_mainHandIsDualWield = false;
+		return;
+	}
 	IFireMode* pReloadFM = 0;
 	EntityId prevWeaponId = 0;
 	if (m_mainHandWeapon && IsServer() && m_mainHand)

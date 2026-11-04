@@ -68,6 +68,13 @@ namespace CoopAI
 	// objects): enemy of the players? alertness 0 idle, 1 suspicious, 2 combat.
 	// false when unknown (and always on the server)
 	bool GetMirroredAI(EntityId id, bool& hostile, int& alertness, bool* pEnabled = 0);
+	// Crysis Coop (client): the server's AI state for him came by his id (0),
+	// only by his name (1), none (2) - for the log
+	int MirroredAIHow(EntityId id);
+	// Crysis Coop (client): the entity the server names (its id there, its
+	// name; a respawn takes a dead one's name): alive 1 the server's is a living
+	// actor, 0 a dead one, -1 not known
+	IEntity* MirrorEntity(EntityId id, const char* name, int alive);
 	// the radar's stealth meter of this machine's player in a coop game, as
 	// in single player: how much the enemies see (bar) and the vehicles'
 	// part (exposure), 0..100; false outside a coop game
@@ -76,7 +83,7 @@ namespace CoopAI
 	EntityId HostPlayerId();
 	// client: a living enemy sits in the vehicle (the vehicle's own check,
 	// which keeps the players out then, asks AI objects a client has not)
-	bool IsVehicleCrewHostile(IVehicle* pVehicle);
+	bool IsVehicleCrewHostile(IVehicle* pVehicle, EntityId userId = 0);
 	// server: a soldier got out of a vehicle (see UpdateVehicleExits)
 	void OnAIExitedVehicle(EntityId id);
 	// server: a player got out of that vehicle (see UpdatePlayerExits)
@@ -181,6 +188,9 @@ namespace CoopAI
 
 	// detailed trace (coop_trace 1): coop_trace_server.log / _client.log
 	bool TraceOn();
+	// server: the loadout catch-up has given this player that item class (or
+	// "ammo:<class>") - not again (a test took it away)
+	void LoadoutGiven(EntityId actor, const char* what);
 	void Trace(const char* fmt, ...);
 	void TraceInput(const char* action, int mode, float value);
 	// HUD calls; a call repeated with the same text (same key) is written once

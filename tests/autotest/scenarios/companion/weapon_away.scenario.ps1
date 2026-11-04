@@ -103,6 +103,8 @@
             # depth at x y: the water's surface (a ray down that hits only water,
             # ent_water = 512; else CryAction.GetWaterInfo) above the terrain
             # (AtD never fails: the watch and the look-ups go on without it)
+            # (the ray is safe by the place only: over a small water area Lua's ray with
+            # ent_water crashes the game, no pcall catches it: probe-ray-null-collider)
             Send-Game host '#function AtD(x,y) local ok,d,w,g=pcall(AtD0,x,y); if ok and d then return d,w,g end return -1,0,0 end'
             Send-Game host '#function AtD0(x,y) local g=System.GetTerrainElevation({x=x,y=y,z=0}); local w; if Physics.RayWorldIntersection({x=x,y=y,z=g+40},{x=0,y=0,z=-41},1,512,g_localActorId,nil,g_HitTable)>0 and g_HitTable[1] and g_HitTable[1].pos and g_HitTable[1].pos.z>g then w=g_HitTable[1].pos.z end; if not w then local l=CryAction.GetWaterInfo({x=x,y=y,z=g+0.2}); if l and l>g+0.2 then w=l end end; if not w then return -1,0,g end return w-g,w,g end'
             Send-Game host '#function AtFar(x,y) for _,b in ipairs(AtBoats or {}) do if (x-b.x)^2+(y-b.y)^2<25 then return false end end return true end'

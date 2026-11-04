@@ -482,6 +482,10 @@ void CGameRules::ClientExplosion(const ExplosionInfo &explosionInfo)
 			if (pShooter->IsPlayer())
 				CryLogAlways("[CoopAnim] %s's explosion here at (%.1f, %.1f, %.1f), damage %.0f", pShooter->GetEntity()->GetName(),
 					explosionInfo.pos.x, explosionInfo.pos.y, explosionInfo.pos.z, explosionInfo.damage);
+	// (and where the AI companion's own rockets and charges went off: it
+	// tells its hits by them, a vehicle's damage never reaches a client)
+	if (!gEnv->bServer)
+		CoopAgent::OnExplosion(explosionInfo.shooterId, explosionInfo.weaponId, explosionInfo.pos);
 
 	if (gEnv->bServer)
   {

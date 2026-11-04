@@ -18,6 +18,7 @@ History:
 #include "Actor.h"
 #include "Game.h"
 #include "C4.h"
+#include "CoopAgent.h"
 
 
 IEntityClass* CPlant::m_pAVMineClass = NULL;
@@ -195,7 +196,10 @@ bool CPlant::GetPlantingParameters(Vec3& pos, Vec3& dir, Vec3& vel) const
 	if (pMC)
 		pMC->GetMovementState(info);
 
-	if (m_pWeapon->GetStats().fp)
+	// (Crysis Coop: the AI companion's game has no first-person view - the
+	// hand's helpers stay at the world's origin: from its eyes, as in third
+	// person)
+	if (m_pWeapon->GetStats().fp && !(CoopAgent::IsCompanion() && pMC))
 		pos = m_pWeapon->GetSlotHelperPos(CItem::eIGS_FirstPerson, m_plantparams.helper.c_str(), true);
 	else if (pMC)
 		pos = info.eyePosition+info.eyeDirection*0.25f;

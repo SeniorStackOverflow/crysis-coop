@@ -35,6 +35,11 @@ namespace CoopAgent
 	// this game is the AI companion (coop_agent 1)
 	bool IsCompanion();
 
+	// this game's network channel ended (eAE_disconnected)
+	void OnDisconnected(int cause);
+	// the host: a load or another level, what could keep the companion out may be gone
+	void OnHostWorldChanged();
+
 	// the companion's player input (CPlayerInput::PreUpdate): turning,
 	// moving, sprinting, jumping as the bot wants them
 	void SteerInput(CPlayer* pPlayer, Ang3& deltaRotation, Vec3& deltaMovement, uint32& actions);
@@ -52,6 +57,12 @@ namespace CoopAgent
 	void OnDamaged(EntityId shooterId, EntityId weaponId);
 	// the server's hit marker: one of its shots hit something (ClHitIndicator)
 	void OnHitIndicator(bool explosion);
+	// an explosion as a client gets it (the companion: where its own rockets
+	// and charges went off; the vehicles' damage never reaches a client)
+	void OnExplosion(EntityId shooterId, EntityId weaponId, const Vec3& pos);
+	// a player whose game is an AI companion's (the server knows it by its
+	// requests; by the companion's name elsewhere)
+	bool IsAgentPlayer(EntityId id);
 	// the companion: where a downed teammate lies in the host's game (told
 	// every couple of seconds; a body falls its own way on each computer);
 	// false: not known lately
@@ -71,12 +82,13 @@ namespace CoopAgent
 	int CompanionState();
 	// how many times its game was started
 	int CompanionTries();
-	// seconds after which a companion still not in the game counts as
-	// failed (it joins in about 45 s; the menu and the HUD say so). After a
-	// load whose aftermath breaks things where the players are (a house a
-	// palm tree lay on fell in) its game makes those breaks again first,
-	// about one a second: 100-110 s, and 90 s told the player too early
+	// seconds with nothing new after which a companion still not in the game
+	// counts as failed (the menu and the HUD say so). After a load whose
+	// aftermath breaks things where the players are (a house a palm tree lay on
+	// fell in) its game makes those breaks again first, about one a second:
+	// 100-110 s, and 90 s told the player too early
 	const int JOIN_TIMEOUT = 150;
-	// seconds since the companion's game was started (0: none)
+	// seconds since the last news of it: its game started, the host's game ready
+	// after a load, its last moment in the game, a step of its join (0: no game)
 	float CompanionSeconds();
 }

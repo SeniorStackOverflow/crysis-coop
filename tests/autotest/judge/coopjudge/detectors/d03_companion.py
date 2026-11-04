@@ -69,7 +69,7 @@ STARTED = "[CoopAgent] AI companion started ("
 ENDED = "[CoopAgent] the AI companion's game ended"
 NOT_STARTED = "[CoopAgent] the AI companion's game could not be started"
 TOLD = "[CoopAgent] told the host: AI companion cannot join"
-TOLD_NO_GAME = "its game did not start"
+TOLD_NO_GAME = ("its game did not start", "its game started 5 times")
 READY = "[CoopAgent] the host's game is ready"
 POS = "[CoopPos] server:"
 KEEP_STAY = "friend(s) stay in the game through the load"
@@ -475,9 +475,9 @@ def d04_companion_lost(ctx):
         if s.startswith(TOLD):
             start, nxt = window_of(l.no)
             end = nxt.no if nxt else len(hl) + 1
-            if TOLD_NO_GAME in s:
+            if any(t in s for t in TOLD_NO_GAME):
                 out.append(Finding(
-                    "D04", "FAIL", "игра компаньона не запустилась (хост показал «AI companion cannot join: its game did not start»)",
+                    "D04", "FAIL", "игра компаньона 5 раз не смогла войти (хост показал «AI companion cannot join: its game ...»)",
                     "%s: '%s' (5 starts used up)" % (l.where(), s[:120]),
                     [l] + ([start] if start else []), key="no_start"))
                 continue

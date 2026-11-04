@@ -785,6 +785,40 @@ void CPlayer::Update(SEntityUpdateContext& ctx, int updateSlot)
 	if (CoopAI::IsCoopSession() && updateSlot == 0 && m_pAnimatedCharacter && m_pAnimatedCharacter->GetAnimationGraphState())
 		CoopTraceUpperBody(m_pAnimatedCharacter->GetAnimationGraphState());
 
+	// Crysis Coop testing (coop_test_laddertrace 1): a player on a ladder,
+	// stepping off its top and 2 s after it, each frame as this game has him
+	if (CoopAI::IsCoopSession() && updateSlot == 0 && IsPlayer())
+	{
+		static ICVar* pLadderTrace = gEnv->pConsole->GetCVar("coop_test_laddertrace");
+		if (pLadderTrace && pLadderTrace->GetIVal())
+		{
+			static std::map<EntityId, float> s_ladderAt;
+			const float now = gEnv->pTimer->GetAsyncCurTime();
+			if (m_stats.isOnLadder || m_stats.isExitingLadder)
+				s_ladderAt[GetEntityId()] = now;
+			std::map<EntityId, float>::const_iterator it = s_ladderAt.find(GetEntityId());
+			if (it != s_ladderAt.end() && now - it->second < 2.0f)
+			{
+				const Vec3 p = GetEntity()->GetWorldPos();
+				Vec3 v(ZERO);
+				if (IPhysicalEntity* pPhys = GetEntity()->GetPhysics())
+				{
+					pe_status_dynamics dyn;
+					if (pPhys->GetStatus(&dyn))
+						v = dyn.v;
+				}
+				const char* onLadder = "-";
+				if (IAnimationGraphState* pState = m_pAnimatedCharacter ? m_pAnimatedCharacter->GetAnimationGraphState() : 0)
+				{
+					const char* out = pState->QueryOutput("OnLadder");
+					onLadder = out ? out : "none";
+				}
+				CryLogAlways("[CoopLadderTrace] %s %s: %.3f %.3f %.3f v %.2f %.2f %.2f on %d exiting %d OnLadder %s", gEnv->bServer ? "server" : IsClient() ? "own" : "copy",
+					GetEntity()->GetName(), p.x, p.y, p.z, v.x, v.y, v.z, m_stats.isOnLadder ? 1 : 0, m_stats.isExitingLadder ? 1 : 0, onLadder);
+			}
+		}
+	}
+
 	if (gEnv->bServer && !IsClient() && IsPlayer())
 	{
 		if (INetChannel *pNetChannel=m_pGameFramework->GetNetChannel(GetChannelId()))
@@ -5774,8 +5808,28 @@ void CPlayer::GrabOnLadder(ELadderActionType reason)
 	if(m_pAnimatedCharacter)
 		m_pAnimatedCharacter->RequestPhysicalColliderMode(eColliderMode_PushesPlayersOnly, eColliderModeLayer_Game, "Player::GrabOnLadder");
 	
+	// Crysis Coop: the AI companion takes a ladder it knows, not by its look (the
+	// look comes to the host bent by the network, a grab by it was refused or
+	// put it wrong): onto the ladder by its height - from the floor at its top
+	// from there, else at its foot
+	const bool coopAgent = CoopAI::IsCoopSession() && ((IsClient() && CoopAgent::IsCompanion()) || (gEnv->bServer && CoopAgent::IsAgentPlayer(GetEntityId())));
+	if (coopAgent && (IsClient() || gEnv->bServer))
+	{
+		Matrix34 entryPos = GetEntity()->GetWorldTM();
+		const float z = entryPos.GetTranslation().z;
+		const bool fromTop = z > m_stats.ladderTop.z - 3.0f;
+		if (fromTop)
+			entryPos.SetTranslation(m_stats.ladderTop - (m_stats.ladderUpDir * 2.5f));
+		else
+			entryPos.SetTranslation(Vec3(m_stats.ladderBottom.x, m_stats.ladderBottom.y, min(max(z, m_stats.ladderBottom.z), m_stats.ladderTop.z - 2.4f)));
+		GetEntity()->SetWorldTM(entryPos);
+		GetEntity()->SetRotation(Quat(Matrix33::CreateOrientation(-m_stats.ladderOrientation, m_stats.ladderUpDir, g_PI)));
+		m_stats.playerRotation = GetEntity()->GetRotation();
+		CryLogAlways("[CoopLadder] %s takes hold of the ladder %s (%s; its top at %.1f %.1f %.1f)", GetEntity()->GetName(), fromTop ? "at its top" : "at its foot",
+			gEnv->bServer ? "the server" : "its own game", m_stats.ladderTop.x, m_stats.ladderTop.y, m_stats.ladderTop.z);
+	}
 	// SNH: moved this from IsLadderUsable
-	if (IsClient() || gEnv->bServer)	
+	else if (IsClient() || gEnv->bServer)
 	{
 		IMovementController* pMC = GetMovementController();
 		if(pMC)
@@ -5826,6 +5880,35 @@ void CPlayer::GrabOnLadder(ELadderActionType reason)
 	}
 }
 
+void CPlayer::CoopSetLadder(const Vec3& top, const Vec3& bottom, const Vec3& orient)
+{
+	m_stats.ladderTop = top;
+	m_stats.ladderBottom = bottom;
+	m_stats.ladderOrientation = orient;
+	m_stats.ladderUpDir = (top - bottom).GetNormalizedSafe(Vec3(0, 0, 1));
+}
+
+void CPlayer::CoopLeaveLadder(const Vec3* pTo)
+{
+	if (!m_stats.isOnLadder && !m_stats.isExitingLadder)
+		return;
+	// (a move onto the ladder's own line - a level's turn in place, an unlink
+	// or a put-back where he is - leaves him on it: off it he fell from half
+	// way up, the review)
+	if (pTo && m_stats.isOnLadder && !m_stats.isExitingLadder)
+	{
+		const Vec3 d = m_stats.ladderTop - m_stats.ladderBottom;
+		const float l2 = d.len2();
+		const float t = l2 > 0.0001f ? min(max((*pTo - m_stats.ladderBottom).Dot(d) / l2, 0.0f), 1.0f) : 0.0f;
+		if (pTo->GetSquaredDistance(m_stats.ladderBottom + d * t) < 0.5f * 0.5f)
+			return;
+	}
+	m_stats.isExitingLadder = false;
+	// (as the end of a step off its top: the others' games let go of him then
+	// even while they still show him stepping off; eLAT_None they would drop)
+	LeaveLadder(eLAT_ReachedEnd);
+}
+
 void CPlayer::RequestLeaveLadder(ELadderActionType reason)
 {
 	if(gEnv->bServer)
@@ -5843,6 +5926,12 @@ void CPlayer::LeaveLadder(ELadderActionType reason)
 	//If playing animation controlled exit, not leave until anim finishes
 	if(m_stats.isExitingLadder && reason!=eLAT_ReachedEnd && reason!=eLAT_Die)
 		return;
+	if (CoopAI::IsCoopSession())
+	{
+		const Vec3 at = GetEntity()->GetWorldPos();
+		CryLogAlways("[CoopLadder] %s off the ladder (%s; reason %d%s) at %.2f %.2f %.2f", GetEntity()->GetName(), gEnv->bServer ? "the server" : IsClient() ? "its own game" : "a copy",
+			(int)reason, reason == eLAT_ExitTop ? ": steps off its top" : "", at.x, at.y, at.z);
+	}
 
 	if(reason==eLAT_ExitTop)
 	{
@@ -5900,6 +5989,27 @@ void CPlayer::LeaveLadder(ELadderActionType reason)
 //------------------------------------------------------------------------
 IMPLEMENT_RMI(CPlayer, SvRequestGrabOnLadder)
 {
+	// Crysis Coop: the AI companion by where it stands, not by its look (this
+	// copy's look is the network's, bent; its first use key the look query
+	// did not even exist yet): by the ladder's line, between its foot and top
+	if (CoopAI::IsCoopSession() && CoopAgent::IsAgentPlayer(GetEntityId()))
+	{
+		// (the ladder's line at its height: a leaning ladder's top is metres off
+		// its foot; a foot over the ground by 1.5 m it reaches)
+		const Vec3 at = GetEntity()->GetWorldPos();
+		const float h = params.topPos.z - params.bottomPos.z;
+		const float t = h > 0.01f ? min(max((at.z - params.bottomPos.z) / h, 0.0f), 1.0f) : 0.0f;
+		const Vec3 line = params.bottomPos + (params.topPos - params.bottomPos) * t;
+		const bool by = Vec3(at.x - line.x, at.y - line.y, 0.0f).GetLength() < 2.0f && at.z > params.bottomPos.z - 2.0f && at.z < params.topPos.z + 1.0f;
+		if (by && !m_stats.isOnLadder)
+		{
+			CoopSetLadder(params.topPos, params.bottomPos, params.ladderOrientation);
+			GrabOnLadder(static_cast<ELadderActionType>(params.reason));
+		}
+		else
+			CryLogAlways("[CoopLadder] the server refuses %s the ladder: %s", GetEntity()->GetName(), m_stats.isOnLadder ? "on one already" : "not by it");
+		return true;
+	}
 	if(IsLadderUsable() && m_stats.ladderTop.IsEquivalent(params.topPos) && m_stats.ladderBottom.IsEquivalent(params.bottomPos))
 	{
 		GrabOnLadder(static_cast<ELadderActionType>(params.reason));
@@ -5915,6 +6025,18 @@ IMPLEMENT_RMI(CPlayer, SvRequestLeaveLadder)
 		if(m_stats.ladderTop.IsEquivalent(params.topPos) && m_stats.ladderBottom.IsEquivalent(params.bottomPos))
 		{
 			LeaveLadder(static_cast<ELadderActionType>(params.reason));
+		}
+		else if (CoopAI::IsCoopSession())
+		{
+			// (a refused strafe or step off is sent again every frame: a line a second)
+			static float s_refusedAt = -100.0f;
+			const float now = gEnv->pTimer->GetCurrTime();
+			if (now - s_refusedAt > 1.0f)
+			{
+				s_refusedAt = now;
+				CryLogAlways("[CoopLadder] the server refuses %s off the ladder (reason %d): another ladder's (top %.2f %.2f %.2f, here %.2f %.2f %.2f)", GetEntity()->GetName(),
+					(int)params.reason, params.topPos.x, params.topPos.y, params.topPos.z, m_stats.ladderTop.x, m_stats.ladderTop.y, m_stats.ladderTop.z);
+			}
 		}
 	}
 	
@@ -5935,6 +6057,14 @@ IMPLEMENT_RMI(CPlayer, ClGrabOnLadder)
 
 	if(!IsClient() || (IsLadderUsable() && m_stats.ladderTop.IsEquivalent(params.topPos) && m_stats.ladderBottom.IsEquivalent(params.bottomPos)))
 	{
+		GrabOnLadder(static_cast<ELadderActionType>(params.reason));
+	}
+	// Crysis Coop: the server put him on it, his look has left it in the round
+	// trip (or the AI companion's, which never needed one): on it here too, or
+	// the server's copy is held on the ladder's line while he walks off below
+	else if (CoopAI::IsCoopSession())
+	{
+		CoopSetLadder(params.topPos, params.bottomPos, params.ladderOrientation);
 		GrabOnLadder(static_cast<ELadderActionType>(params.reason));
 	}
 	return true;
